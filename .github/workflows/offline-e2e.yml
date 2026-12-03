@@ -1,0 +1,264 @@
+name: Offline E2E
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: offline-e2e-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  OPENSPEC_TELEMETRY: "0"
+  RUST_VERSION: "1.95.0"
+
+jobs:
+  spec:
+    name: OpenSpec (strict)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate the accepted design and specifications
+        env:
+          CI: "true"
+          NPM_CONFIG_AUDIT: "false"
+          NPM_CONFIG_FUND: "false"
+        run: |
+          npx --yes @fission-ai/openspec@1.6.0 validate build-offline-converter --strict --no-interactive
+          npx --yes @fission-ai/openspec@1.6.0 validate add-fast-parity-evidence --strict --no-interactive
+          npx --yes @fission-ai/openspec@1.6.0 validate add-selected-cf-extract --strict --no-interactive
+          npx --yes @fission-ai/openspec@1.6.0 validate implement-edt-project-conversion --strict --no-interactive
+
+  quality:
+    name: Quality
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Enforce EDT-derived corpus governance
+        shell: pwsh
+        run: |
+          ./tools/validate-edt-corpus.ps1 -RepositoryRoot . -SelfTest
+          ./tools/validate-edt-corpus.ps1 -RepositoryRoot .
+
+      - name: Enforce physical-adapter policy guard
+        shell: pwsh
+        run: |
+          ./tools/validate-physical-adapter-policy.ps1 -RepositoryRoot .
+          ./tools/validate-physical-adapter-policy.ps1 -RepositoryRoot . -SelfTest
+
+      - name: Install pinned Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Lint standalone workspace crates offline
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: cargo clippy --locked --workspace --exclude ibcmd-rs --all-targets -- -D warnings
+
+  offline-matrix:
+    name: Offline matrix (${{ matrix.name }})
+    needs: [spec, quality]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            binary: target/release/ibcmd-rs
+          - name: Windows
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            binary: target/release/ibcmd-rs.exe
+          - name: Linux ARM64
+            os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            binary: target/release/ibcmd-rs
+          - name: macOS ARM64
+            os: macos-15
+            target: aarch64-apple-darwin
+            binary: target/release/ibcmd-rs
+          - name: macOS Intel
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            binary: target/release/ibcmd-rs
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select a physical temporary directory
+        shell: pwsh
+        run: |
+          $physicalTemp = Join-Path $env:RUNNER_TEMP 'ibcmd-physical-tmp'
+          New-Item -ItemType Directory -Force -Path $physicalTemp | Out-Null
+          foreach ($name in @('TEMP', 'TMP', 'TMPDIR')) {
+            "$name=$physicalTemp" >> $env:GITHUB_ENV
+          }
+
+      - name: Enforce EDT-derived corpus governance
+        shell: pwsh
+        run: |
+          ./tools/validate-edt-corpus.ps1 -RepositoryRoot . -SelfTest
+          ./tools/validate-edt-corpus.ps1 -RepositoryRoot .
+
+      - name: Test EDT corpus governance under Windows PowerShell
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $pester = Get-Module -ListAvailable Pester |
+            Sort-Object Version -Descending |
+            Select-Object -First 1
+          if ($null -eq $pester) {
+            throw 'Pester is required for the Windows PowerShell governance test.'
+          }
+          Import-Module $pester.Path
+          if ($pester.Version.Major -ge 5) {
+            $result = Invoke-Pester -Path tests/scripts/validate-edt-corpus.Tests.ps1 -PassThru
+          } else {
+            $result = Invoke-Pester -Script tests/scripts/validate-edt-corpus.Tests.ps1 -PassThru
+          }
+          if ($result.FailedCount -ne 0) {
+            exit 1
+          }
+
+      - name: Enforce physical-adapter policy guard
+        shell: pwsh
+        run: |
+          ./tools/validate-physical-adapter-policy.ps1 -RepositoryRoot .
+          ./tools/validate-physical-adapter-policy.ps1 -RepositoryRoot . -SelfTest
+
+      - name: Install pinned Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test installed-EDT oracle guards without the platform
+        shell: pwsh
+        run: |
+          python tests/scripts/edt_oracle_test.py
+          if ($LASTEXITCODE -ne 0) { throw 'edt_oracle_test failed' }
+          python tests/scripts/edt_warm_context_test.py
+          if ($LASTEXITCODE -ne 0) { throw 'edt_warm_context_test failed' }
+          python tests/scripts/edt_release_audit_test.py
+          if ($LASTEXITCODE -ne 0) { throw 'edt_release_audit_test failed' }
+          python tests/scripts/linux_abi_test.py
+          if ($LASTEXITCODE -ne 0) { throw 'linux_abi_test failed' }
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Native dependency objects must not cross runner ABI boundaries.
+          key: abi-v1-${{ matrix.os }}-${{ matrix.target }}
+
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+
+      - name: Validate bundled schema corpus
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: cargo test --locked -p ibcmd-schema
+
+      - name: Compile every standalone target offline
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: cargo check --locked --workspace --all-targets --no-default-features
+
+      - name: Test standalone workspace crates offline
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: cargo test --locked --workspace --exclude ibcmd-rs
+
+      - name: Test root integration suites offline
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: cargo test --locked -p ibcmd-rs --test '*' --no-default-features
+
+      - name: Test Configuration root contracts offline
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: cargo test --locked -p ibcmd-rs --lib configuration_ --no-default-features
+
+      - name: Retain binary for failed release boundary investigation
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-boundary-binary-${{ matrix.target }}
+          path: |
+            target/debug/ibcmd-rs
+            target/debug/ibcmd-rs.exe
+          if-no-files-found: ignore
+          retention-days: 3
+
+      - name: Build the release-shaped binary offline
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: cargo build --locked --release --no-default-features
+
+      - name: Verify Ubuntu 22.04 GLIBC compatibility
+        if: runner.os == 'Linux'
+        run: python scripts/audit_linux_abi.py --binary ${{ matrix.binary }} --target ${{ matrix.target }} --output target/offline-evidence/${{ matrix.target }}.abi.json
+
+      - name: Verify native micro-corpus parity offline
+        shell: pwsh
+        run: ./tools/verify-native-evidence.ps1 -RepositoryRoot . -BinaryPath ${{ matrix.binary }}
+
+      - name: Generate deterministic runtime SBOM
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: python scripts/generate_sbom.py --manifest-path Cargo.toml --output target/offline-evidence/${{ matrix.target }}.sbom.cdx.json --target ${{ matrix.target }}
+
+      - name: Audit clean-environment release boundary
+        run: python scripts/audit_release.py --binary ${{ matrix.binary }} --sbom target/offline-evidence/${{ matrix.target }}.sbom.cdx.json
+
+      - name: Package and audit the exact tested binary
+        shell: pwsh
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: |
+          $version = python -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['package']['version'])"
+          $env:SOURCE_DATE_EPOCH = git log -1 --format=%ct
+          $stem = "target/offline-evidence/ibcmd-rs-$version-${{ matrix.target }}"
+          $sbom = "target/offline-evidence/${{ matrix.target }}.sbom.cdx.json"
+          python scripts/package_release.py --binary ${{ matrix.binary }} --sbom $sbom --output "$stem.zip" --version $version --target ${{ matrix.target }} --repository-root .
+          if ($LASTEXITCODE -ne 0) { throw 'Release packaging failed' }
+          python scripts/audit_release.py --binary ${{ matrix.binary }} --sbom $sbom --archive "$stem.zip" --checksum "$stem.zip.sha256"
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged release audit failed' }
+
+      - name: Upload evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: offline-evidence-${{ matrix.target }}
+          path: target/offline-evidence/*
+          if-no-files-found: error
+          retention-days: 14

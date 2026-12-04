@@ -1,6 +1,6 @@
 # ibcmd-rs (форк для BSLunpack / 1c-bsl-mcp-suite)
 
-Форк [khorevaa/ibcmd-rs](https://github.com/khorevaa/ibcmd-rs) (база `v0.4.1`) с потоковым экспортом, расширенной поддержкой старых форматов `.cf` (до 8.3.27) и исправлениями для полной распаковки конфигураций 1С:ERP и расширений `.cfe`.
+Форк [Untru/ibcmd-rs](https://github.com/Untru/ibcmd-rs) (база `v0.4.1`) с потоковым экспортом, расширенной поддержкой старых форматов `.cf` (до 8.3.27) и исправлениями для полной распаковки конфигураций 1С:ERP и расширений `.cfe`.
 
 [![Rust](https://img.shields.io/badge/Rust-edition%202024-orange)](#как-собрать-самому)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
@@ -61,6 +61,6 @@ cargo test -p ibcmd-schema
 
 ## Благодарности и лицензия
 
-- Огромная благодарность авторам оригинального **[khorevaa/ibcmd-rs](https://github.com/khorevaa/ibcmd-rs)** за базовую Rust-реализацию форматов 1С.
+- Огромная благодарность авторам оригинального **[Untru/ibcmd-rs](https://github.com/Untru/ibcmd-rs)** за базовую Rust-реализацию форматов 1С.
 - **Saby / v8unpack** - за открытые наработки по бинарным контейнерам `.cf` / `.cfe`.
 - Распространяется под лицензией **MIT** - см. [LICENSE](LICENSE).

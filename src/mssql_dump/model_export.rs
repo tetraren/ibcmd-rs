@@ -79,6 +79,9 @@ fn root_kind(full_name: &str) -> &str {
 /// The folder a kind's files go to (`Catalog` -> `Catalogs`, `Form` ->
 /// `Forms`).
 fn kind_folder(kind: &str) -> Option<String> {
+    if kind == "Table" {
+        return Some("Tables".to_string());
+    }
     let folder = if kind == "FilterCriterion" {
         "FilterCriteria".to_string()
     } else if let Some(rest) = kind.strip_prefix("ChartOf") {
@@ -130,6 +133,20 @@ impl ModelPlan {
         let compatibility_mode = root.and_then(|row| {
             parse_configuration_properties_from_text(&row.text, &BTreeMap::new(), source_version)
                 .and_then(|properties| properties.compatibility_mode)
+                .or_else(|| {
+                    let raw = raw_by_name.get(row.file_name.as_str())?;
+                    let text = raw_row_text(raw).ok()?;
+                    let tree = parse_row(&text).ok()?;
+                    let ctx = ExportContext {
+                        names: NameIndex::default(),
+                        version: source_version.as_str().to_string(),
+                        compat: Compat(8, 3, 27),
+                    };
+                    let elem = crate::metadata_model::root::export::decode(&tree, &ctx).ok()?;
+                    elem.path(&["Properties", "CompatibilityMode"])
+                        .map(|n| n.text.clone())
+                        .filter(|s| !s.is_empty())
+                })
         });
         // A row that names no compatibility runs in the platform's own: the
         // release the registry maps the XML format to.
@@ -664,6 +681,9 @@ pub fn configuration_compatibility_8_5_or_later(args: &MssqlDumpConfigArgs) -> R
 /// A row of a modelled kind the model could not write: said once per row on
 /// stderr (the first twenty), and the legacy converter writes it.
 pub(super) fn report_fallback(file_name: &str, error: &anyhow::Error) {
+    if quiet_summaries() {
+        return;
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
     static REPORTED: AtomicUsize = AtomicUsize::new(0);
     if REPORTED.fetch_add(1, Ordering::Relaxed) < 20 {

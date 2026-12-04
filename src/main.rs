@@ -62,15 +62,32 @@ fn run() -> Result<()> {
                 }
             }
         }
-        Commands::Cf(args) => match ibcmd_rs::commands::cf::run(args) {
-            Ok(report) => println!("{}", serde_json::to_string_pretty(&report)?),
-            Err(error) => {
-                let rendered = serde_json::to_string_pretty(error.report())
-                    .unwrap_or_else(|_| "{\"schema_version\":1,\"command\":\"cf\",\"ok\":false,\"errors\":[{\"code\":\"report_serialization_failed\",\"message\":\"failed to serialize CF error report\"}]}".to_owned());
-                eprintln!("{rendered}");
-                std::process::exit(2);
+        Commands::Cf(args) => {
+            let stream_stdout = matches!(
+                &args.command,
+                ibcmd_rs::cli::CfCommands::Export(export_args) if export_args.stream_stdout
+            );
+            match ibcmd_rs::commands::cf::run(args) {
+                Ok(report) if stream_stdout => {
+                    use std::io::Write;
+                    let json = serde_json::to_vec(&report)?;
+                    let len = u32::try_from(json.len())
+                        .map_err(|_| anyhow!("export report exceeds u32 length"))?;
+                    let mut stdout = std::io::stdout().lock();
+                    stdout.write_all(&[2u8])?;
+                    stdout.write_all(&len.to_le_bytes())?;
+                    stdout.write_all(&json)?;
+                    stdout.flush()?;
+                }
+                Ok(report) => println!("{}", serde_json::to_string_pretty(&report)?),
+                Err(error) => {
+                    let rendered = serde_json::to_string_pretty(error.report())
+                        .unwrap_or_else(|_| "{\"schema_version\":1,\"command\":\"cf\",\"ok\":false,\"errors\":[{\"code\":\"report_serialization_failed\",\"message\":\"failed to serialize CF error report\"}]}".to_owned());
+                    eprintln!("{rendered}");
+                    std::process::exit(2);
+                }
             }
-        },
+        }
         // The platform ibcmd's modes: its syntax, its messages, its exit codes.
         Commands::Infobase(args) => std::process::exit(ibcmd_rs::dropin::run_infobase(&args.args)),
         Commands::Help(args) => std::process::exit(ibcmd_rs::dropin::run_help(&args.args)),

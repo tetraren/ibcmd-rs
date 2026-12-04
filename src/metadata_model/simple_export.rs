@@ -51,7 +51,10 @@ pub(crate) fn use_standard_commands(kind: &str, row: &Brace) -> Option<bool> {
     let payload = item(root, 1).ok()?;
     match kind {
         "Constant" => {
-            let fields = record(payload, "16", "Constant").ok()?;
+            let fields = list(payload).ok()?;
+            if !matches!(atom(item(fields, 0).ok()?).ok(), Some("14" | "16")) {
+                return None;
+            }
             Some(bool_text(fields.get(7)?).ok()? == "true")
         }
         _ => None,
@@ -160,10 +163,15 @@ const CONSTANT_PROPERTIES: &[&str] = &[
 /// <UseStandardCommands>,<ExtendedPresentation>,<Explanation>,<DefaultForm>,
 /// <flag>,<DataHistory>,<ValueKey ids>,<Update...>,<Execute...>}`
 fn constant(payload: &Brace, context: &ExportContext) -> Result<Element> {
-    let fields = record(payload, "16", "Constant")?;
-    if fields.len() != 17 {
-        bail!("a constant record has 17 values, not {}", fields.len());
-    }
+    let fields = list(payload)?;
+    let version = atom(item(fields, 0)?)?;
+    let is_v14 = match (version, fields.len()) {
+        ("16", 17) => false,
+        ("14", 12) => true,
+        ("16", len) => bail!("a constant record has 17 values, not {len}"),
+        ("14", len) => bail!("a v14 constant record has 12 values, not {len}"),
+        _ => bail!("not a Constant record: {}", short(payload)),
+    };
     let body = item(fields, 1)?;
     let head = crate::metadata_model::export::values::attribute_header(body)?;
     let full_name = format!("Constant.{}", head.name);
@@ -179,13 +187,31 @@ fn constant(payload: &Brace, context: &ExportContext) -> Result<Element> {
             "ExtendedPresentation" => localized_element(name, &fields[8])?,
             "Explanation" => localized_element(name, &fields[9])?,
             "DataLockControlMode" => leaf(name, code_text(&fields[6], DATA_LOCK_CONTROL_MODE)?),
-            "DataHistory" => leaf(name, code_text(&fields[12], DATA_HISTORY)?),
-            "UpdateDataHistoryImmediatelyAfterWrite" => leaf(name, bool_text(&fields[15])?),
-            "ExecuteAfterWriteDataHistoryVersionProcessing" => leaf(name, bool_text(&fields[16])?),
+            "DataHistory" => {
+                if is_v14 {
+                    leaf(name, "DontUse")
+                } else {
+                    leaf(name, code_text(&fields[12], DATA_HISTORY)?)
+                }
+            }
+            "UpdateDataHistoryImmediatelyAfterWrite" => {
+                if is_v14 {
+                    leaf(name, "false")
+                } else {
+                    leaf(name, bool_text(&fields[15])?)
+                }
+            }
+            "ExecuteAfterWriteDataHistoryVersionProcessing" => {
+                if is_v14 {
+                    leaf(name, "false")
+                } else {
+                    leaf(name, bool_text(&fields[16])?)
+                }
+            }
             other => bail!("a constant has no <{other}>"),
         })
     })?;
-    let internal = el("InternalInfo")
+    let mut internal = el("InternalInfo")
         .child(generated_type(
             format!("ConstantManager.{}", head.name),
             "Manager",
@@ -197,13 +223,15 @@ fn constant(payload: &Brace, context: &ExportContext) -> Result<Element> {
             "ValueManager",
             &fields[4],
             &fields[5],
-        )?)
-        .child(generated_type(
+        )?);
+    if !is_v14 {
+        internal = internal.child(generated_type(
             format!("ConstantValueKey.{}", head.name),
             "ValueKey",
             &fields[13],
             &fields[14],
         )?);
+    }
     Ok(object(
         "Constant",
         &head.uuid,
@@ -640,7 +668,7 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
         ),
         "Constant" => {
             let head = crate::metadata_model::export::values::attribute_header(item(fields, 1)?)?;
-            let types = vec![
+            let mut types = vec![
                 generated(
                     format!("ConstantManager.{}", head.name),
                     "Manager",
@@ -653,13 +681,15 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
                     item(fields, 4)?,
                     item(fields, 5)?,
                 )?,
-                generated(
+            ];
+            if fields.len() >= 15 {
+                types.push(generated(
                     format!("ConstantValueKey.{}", head.name),
                     "ValueKey",
                     item(fields, 13)?,
                     item(fields, 14)?,
-                )?,
-            ];
+                )?);
+            }
             (head, types, Vec::new())
         }
         "DefinedType" => {

@@ -49,7 +49,13 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
     let root = list(row)?;
     let payload = item(root, 1)?;
     let head = match kind {
-        "Subsystem" => header(item(record(payload, "22", kind)?, 1)?)?,
+        "Subsystem" => {
+            let fields = list(payload)?;
+            if !matches!(atom(item(fields, 0)?)?, "20" | "21" | "22") {
+                bail!("not a Subsystem record: {}", short(payload));
+            }
+            header(item(fields, 1)?)?
+        }
         "CommonForm" => {
             let fields = record(payload, "4", kind)?;
             header(item(list(item(fields, 1)?)?, 1)?)?
@@ -96,7 +102,11 @@ fn header_properties(head: &Header) -> Result<Element> {
 /// `{1,{22,<header>,help,{0,0},in interface,<picture>,<explanation>,
 /// {0,N,<content refs>},one command},1,{<children class>,K,<uuids>}}`
 fn subsystem(root: &[Brace], names: &NameIndex) -> Result<Element> {
-    let fields = record(item(root, 1)?, "22", "Subsystem")?;
+    let payload = item(root, 1)?;
+    let fields = list(payload)?;
+    if !matches!(atom(item(fields, 0)?)?, "20" | "21" | "22") {
+        bail!("not a Subsystem record: {}", short(payload));
+    }
     let head = header(item(fields, 1)?)?;
     let stored = list(item(fields, 7)?)?;
     if atom(item(stored, 0)?)? != "0" {
@@ -112,10 +122,14 @@ fn subsystem(root: &[Brace], names: &NameIndex) -> Result<Element> {
             leaf("xr:Item", metadata_ref_text(reference, names)?).attr("type", "xr:MDObjectRef"),
         );
     }
+    let use_one_command = match fields.get(8) {
+        Some(node) => flag("UseOneCommand", node)?,
+        None => leaf("UseOneCommand", "false"),
+    };
     let properties = header_properties(&head)?
         .child(flag("IncludeHelpInContents", item(fields, 2)?)?)
         .child(flag("IncludeInCommandInterface", item(fields, 4)?)?)
-        .child(flag("UseOneCommand", item(fields, 8)?)?)
+        .child(use_one_command)
         .child(localized_element("Explanation", item(fields, 6)?)?)
         .child(picture(item(fields, 5)?, names)?)
         .child(content);

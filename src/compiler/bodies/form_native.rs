@@ -282,6 +282,7 @@ pub(crate) const WEB_COLOR_CODES: &[(&str, &str)] = &[
     ("MistyRose", "98"),
     ("Moccasin", "96"),
     ("NavajoWhite", "100"),
+    ("Olive", "103"),
     ("Orange", "105"),
     ("OrangeRed", "106"),
     ("PaleGreen", "109"),
@@ -4069,6 +4070,12 @@ const ITEM_STANDARD_COMMAND_UUIDS: &[(&str, bool, &str, &str)] = &[
         false,
         "SearchHistory",
         "d96b0c03-b209-4d01-a3fc-17a14f873b64",
+    ),
+    (
+        "Table",
+        false,
+        "DeselectAll",
+        "03022d03-1986-4dc4-93c2-03d995332357",
     ),
     (
         "Table",

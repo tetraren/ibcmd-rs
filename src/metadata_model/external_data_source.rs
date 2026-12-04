@@ -10,10 +10,16 @@ use ibcmd_core::identity::ObjectUuid;
 use ibcmd_schema::external_data_source as schema;
 use ibcmd_xml::{XmlReader, decode_empty_external_data_source, metadata::MetadataEnvelope};
 
-use super::brace::{Brace, NIL_UUID, parse_row};
+use super::brace::{Brace, parse_row};
 use super::common::Header;
-use super::export::values::{header, header_elements};
-use super::export::{Build, GeneratedTypeName, ObjectNames, atom, el, leaf, list, write_document};
+use super::export::values::{
+    Owner, attribute_header, attribute_properties, bool_text, code_text, header, header_elements,
+    localized_element, reference_name, value_element,
+};
+use super::export::{
+    Build, ExportContext, GeneratedTypeName, ObjectNames, atom, el, item, leaf, list, number,
+    short, string, write_document, xml_text,
+};
 use super::xml::Element;
 use super::{DescriptorContext, ObjectXml};
 use crate::brace_list;
@@ -23,6 +29,7 @@ struct Record {
     head: Header,
     generated: [(String, String); 3],
     lock_mode: i64,
+    table_uuids: Vec<String>,
 }
 
 /// Exact original source admission precedes the legacy local-name DOM.
@@ -93,6 +100,7 @@ pub(crate) fn compile_admitted(
         head,
         generated,
         lock_mode,
+        table_uuids: Vec::new(),
     }
     .to_brace())
 }
@@ -139,12 +147,8 @@ impl Record {
         let decoded_head = header(&identity[1])?;
         let own_identity = list(&stored_head[1])?;
         if own_identity.len() != 3
-            || atom(&own_identity[0])? != "1"
+            || !matches!(atom(&own_identity[0])?, "0" | "1")
             || atom(&own_identity[1])? != "0"
-            || [5, 6, 8]
-                .iter()
-                .any(|slot| stored_head[*slot].as_atom() != Some("0"))
-            || atom(&stored_head[7])? != NIL_UUID
         {
             bail!("ExternalDataSource invalid header identity/tail");
         }
@@ -176,20 +180,41 @@ impl Record {
         let mode = schema::data_lock_name(atom(&body[9])?)
             .ok_or_else(|| anyhow!("ExternalDataSource unknown lock mode"))?;
         let lock_mode = schema::data_lock_code(mode).expect("schema inverse");
+        let mut table_uuids = Vec::new();
         for (collection, expected) in outer[3..].iter().zip(schema::EMPTY_COLLECTIONS) {
             let fields = list(collection)?;
-            if fields.len() != 2 || atom(&fields[0])? != expected || atom(&fields[1])? != "0" {
-                bail!("ExternalDataSource requires the exact empty child collections");
+            if fields.len() < 2 || atom(&fields[0])? != expected {
+                bail!("ExternalDataSource unexpected child collection");
+            }
+            let declared = number(&fields[1])? as usize;
+            if fields.len() != 2 + declared {
+                bail!("ExternalDataSource child collection count mismatch");
+            }
+            if expected == "e3403acd-1c95-421b-87e4-4dfa29d38b52" {
+                for u in &fields[2..] {
+                    table_uuids.push(uuid(atom(u)?)?);
+                }
+            } else if declared != 0 {
+                bail!("ExternalDataSource requires empty non-table collections");
             }
         }
         Ok(Self {
             head,
             generated,
             lock_mode,
+            table_uuids,
         })
     }
 
-    fn element(&self) -> Element {
+    fn from_brace_empty(row: &Brace) -> Result<Self> {
+        let record = Self::from_brace(row)?;
+        if !record.table_uuids.is_empty() {
+            bail!("ExternalDataSource requires the exact empty child collections");
+        }
+        Ok(record)
+    }
+
+    fn element(&self, names: Option<&super::export::NameIndex>) -> Result<Element> {
         let mut internal = el("InternalInfo");
         for (category, (type_id, value_id)) in
             schema::GENERATED_CATEGORIES.iter().zip(&self.generated)
@@ -205,19 +230,326 @@ impl Record {
         let header_tree = self.head.to_brace();
         let head = header(&header_tree).expect("validated header");
         let fields = header_elements(&head).expect("validated localized string");
-        el(schema::KIND)
+        let mut children = el("ChildObjects");
+        if !self.table_uuids.is_empty() {
+            let names = names.ok_or_else(|| anyhow!("ExternalDataSource tables require names"))?;
+            let prefix = format!("{}.{}.Table.", schema::KIND, self.head.name);
+            for table_uuid in &self.table_uuids {
+                let full = names
+                    .name(table_uuid)
+                    .ok_or_else(|| anyhow!("no name for Table {table_uuid}"))?;
+                let short_name = full
+                    .strip_prefix(&prefix)
+                    .ok_or_else(|| anyhow!("Table {full} is not owned by {}", self.head.name))?;
+                children.children.push(leaf("Table", short_name));
+            }
+        }
+        Ok(el(schema::KIND)
             .attr("uuid", &self.head.uuid)
             .child(internal)
             .child(el("Properties").children(fields).child(leaf(
                 "DataLockControlMode",
                 schema::data_lock_name(&self.lock_mode.to_string()).expect("validated mode"),
             )))
-            .child(el("ChildObjects"))
+            .child(children))
     }
 }
 
 pub(crate) fn decode(row: &Brace) -> Result<Element> {
-    Ok(Record::from_brace(row)?.element())
+    Record::from_brace_empty(row)?.element(None)
+}
+
+pub(crate) fn decode_with_context(row: &Brace, context: &ExportContext) -> Result<Element> {
+    Record::from_brace(row)?.element(Some(&context.names))
+}
+
+const EDS_TABLE_FIELDS_COLL: &str = "c7075688-01c1-41ba-bd1c-1023c8189079";
+const EDS_TABLE_FORMS_COLL: &str = "5bb6f09e-5d80-41f6-8070-9faa4d15b69b";
+const EDS_TABLE_TEMPLATES_COLL: &str = "3daea016-69b7-4ed4-9453-127911372fe6";
+const EDS_TABLE_COMMANDS_COLL: &str = "17816ebc-4068-496e-adc4-8879945a832f";
+
+pub(crate) fn table_names(row: &Brace, owner: &str) -> Result<ObjectNames> {
+    let root = list(row)?;
+    let owner_rec = list(item(root, 1)?)?;
+    if atom(item(owner_rec, 0)?)? != "11" {
+        bail!("not an ExternalDataSource Table record: {}", short(row));
+    }
+    let head = header(item(list(item(owner_rec, 1)?)?, 1)?)?;
+    let eds_name = owner
+        .strip_prefix("ExternalDataSource.")
+        .unwrap_or(owner);
+    let full_name = format!("{owner}.Table.{}", head.name);
+    let mut types = Vec::new();
+    let type_slots = [
+        ("Manager", 2usize),
+        ("Object", 10),
+        ("Ref", 12),
+        ("List", 14),
+        ("Record", 6),
+        ("RecordSet", 4),
+        ("RecordKey", 8),
+        ("RecordManager", 36),
+    ];
+    for (category, slot) in type_slots {
+        types.push(GeneratedTypeName {
+            name: format!("ExternalDataSourceTable{category}.{eds_name}.{}", head.name),
+            category: category.to_string(),
+            type_id: atom(item(owner_rec, slot)?)?.to_string(),
+            value_id: atom(item(owner_rec, slot + 1)?)?.to_string(),
+        });
+    }
+    let mut children = Vec::new();
+    let count = number(item(root, 2)?)? as usize;
+    for coll in root.iter().skip(3).take(count) {
+        let fields = list(coll)?;
+        if atom(item(fields, 0)?)? == EDS_TABLE_FIELDS_COLL {
+            let n = number(item(fields, 1)?)? as usize;
+            for entry in fields.iter().skip(2).take(n) {
+                let rec = list(item(list(entry)?, 0)?)?;
+                let fhead = attribute_header(item(rec, 1)?)?;
+                children.push((format!("{full_name}.Field.{}", fhead.name), fhead.uuid));
+            }
+        }
+    }
+    Ok(ObjectNames {
+        uuid: head.uuid,
+        full_name,
+        children,
+        types,
+    })
+}
+
+pub(crate) fn decode_table(row: &Brace, context: &ExportContext) -> Result<Element> {
+    let root = list(row)?;
+    let rec = list(item(root, 1)?)?;
+    if atom(item(rec, 0)?)? != "11" {
+        bail!("not an ExternalDataSource Table record: {}", short(row));
+    }
+    let head = header(item(list(item(rec, 1)?)?, 1)?)?;
+    let full_name = context
+        .names
+        .name(&head.uuid)
+        .ok_or_else(|| anyhow!("no name for Table {}", head.uuid))?
+        .to_string();
+    let eds_name = full_name
+        .strip_prefix("ExternalDataSource.")
+        .and_then(|rest| rest.split_once(".Table."))
+        .map(|(e, _)| e)
+        .ok_or_else(|| anyhow!("{full_name} is not an ExternalDataSource Table"))?;
+    let owner = Owner {
+        kind: "Table",
+        full_name: &full_name,
+    };
+
+    let mut internal = el("InternalInfo");
+    for (category, slot) in [
+        ("Manager", 2usize),
+        ("Object", 10),
+        ("Ref", 12),
+        ("List", 14),
+        ("Record", 6),
+        ("RecordSet", 4),
+        ("RecordKey", 8),
+        ("RecordManager", 36),
+    ] {
+        internal.children.push(
+            el("xr:GeneratedType")
+                .attr(
+                    "name",
+                    format!("ExternalDataSourceTable{category}.{eds_name}.{}", head.name),
+                )
+                .attr("category", category)
+                .child(leaf("xr:TypeId", atom(item(rec, slot)?)?))
+                .child(leaf("xr:ValueId", atom(item(rec, slot + 1)?)?)),
+        );
+    }
+
+    let [name, synonym, comment] = header_elements(&head)?;
+    let mut key_fields = el("KeyFields");
+    {
+        let kf = list(item(rec, 18)?)?;
+        let n = number(item(kf, 1)?)? as usize;
+        for entry in kf.iter().skip(2).take(n) {
+            let payload = list(item(list(entry)?, 2)?)?;
+            let target = atom(item(payload, 1)?)?;
+            key_fields
+                .children
+                .push(leaf("xr:Field", reference_name(target, &context.names)?));
+        }
+    }
+    let expr = list(item(rec, 44)?)?;
+    let modes = list(item(rec, 41)?)?;
+    let mut based_on = el("BasedOn");
+    {
+        let bo = list(item(rec, 49)?)?;
+        let n = number(item(bo, 1)?)? as usize;
+        for entry in bo.iter().skip(2).take(n) {
+            let payload = list(item(list(entry)?, 2)?)?;
+            let target = atom(item(payload, 1)?)?;
+            based_on.children.push(
+                leaf("xr:Item", reference_name(target, &context.names)?)
+                    .attr("type", "xr:MDObjectRef"),
+            );
+        }
+    }
+    let ref_or_empty = |slot: usize| -> Result<String> {
+        reference_name(atom(item(rec, slot)?)?, &context.names)
+    };
+    let properties = el("Properties")
+        .child(name)
+        .child(synonym)
+        .child(comment)
+        .child(leaf(
+            "TableType",
+            code_text(item(rec, 16)?, &[("Query", 0), ("Table", 1)])?,
+        ))
+        .child(leaf("NameInDataSource", xml_text(string(item(rec, 17)?)?)))
+        .child(leaf(
+            "ExpressionInDataSource",
+            xml_text(string(item(expr, 1)?)?),
+        ))
+        .child(leaf(
+            "TableDataType",
+            code_text(item(rec, 20)?, &[("NonobjectData", 0), ("ObjectData", 1)])?,
+        ))
+        .child(key_fields)
+        .child(leaf("PresentationField", ref_or_empty(19)?))
+        .child(leaf("ParentField", ref_or_empty(38)?))
+        .child(value_element(
+            "UnfilledParentValue",
+            item(rec, 39)?,
+            &context.names,
+        )?)
+        .child(el("Characteristics"))
+        .child(leaf("UseStandardCommands", bool_text(item(rec, 21)?)?))
+        .child(leaf("QuickChoice", bool_text(item(rec, 22)?)?))
+        .child(el("InputByString"))
+        .child(leaf(
+            "CreateOnInput",
+            code_text(item(rec, 40)?, &[("Auto", 0), ("DontUse", 1), ("Use", 2)])?,
+        ))
+        .child(leaf(
+            "SearchStringModeOnInputByString",
+            code_text(item(modes, 0)?, &[("Begin", 1), ("AnyPart", 2)])?,
+        ))
+        .child(leaf(
+            "ChoiceDataGetModeOnInputByString",
+            code_text(item(modes, 2)?, &[("Directly", 0), ("Background", 1)])?,
+        ))
+        .child(leaf(
+            "ChoiceHistoryOnInput",
+            code_text(item(rec, 42)?, &[("Auto", 0), ("DontUse", 1)])?,
+        ))
+        .child(leaf("DefaultObjectForm", ref_or_empty(23)?))
+        .child(leaf("DefaultRecordForm", ref_or_empty(24)?))
+        .child(leaf("DefaultListForm", ref_or_empty(25)?))
+        .child(leaf("DefaultChoiceForm", ref_or_empty(26)?))
+        .child(localized_element("ObjectPresentation", item(rec, 27)?)?)
+        .child(localized_element(
+            "ExtendedObjectPresentation",
+            item(rec, 28)?,
+        )?)
+        .child(localized_element("RecordPresentation", item(rec, 34)?)?)
+        .child(localized_element(
+            "ExtendedRecordPresentation",
+            item(rec, 35)?,
+        )?)
+        .child(localized_element("ListPresentation", item(rec, 29)?)?)
+        .child(localized_element(
+            "ExtendedListPresentation",
+            item(rec, 30)?,
+        )?)
+        .child(localized_element("Explanation", item(rec, 31)?)?)
+        .child(leaf("IncludeHelpInContents", bool_text(item(rec, 43)?)?))
+        .child(leaf("ReadOnly", bool_text(item(rec, 45)?)?))
+        .child(leaf(
+            "TransactionsIsolationLevel",
+            code_text(
+                item(rec, 46)?,
+                &[
+                    ("Auto", 0),
+                    ("ReadUncommitted", 1),
+                    ("ReadCommitted", 2),
+                    ("RepeatableRead", 3),
+                    ("Serializable", 4),
+                ],
+            )?,
+        ))
+        .child(leaf("DataVersionField", ref_or_empty(47)?))
+        .child(leaf(
+            "EditType",
+            code_text(
+                item(rec, 48)?,
+                &[("InList", 0), ("InDialog", 1), ("BothWays", 2)],
+            )?,
+        ))
+        .child(based_on)
+        .child(el("DataLockFields"))
+        .child(leaf(
+            "DataLockControlMode",
+            code_text(item(rec, 51)?, &[("Automatic", 0), ("Managed", 1)])?,
+        ));
+
+    let mut children = el("ChildObjects");
+    let count = number(item(root, 2)?)? as usize;
+    for coll in root.iter().skip(3).take(count) {
+        let fields = list(coll)?;
+        let class = atom(item(fields, 0)?)?;
+        let n = number(item(fields, 1)?)? as usize;
+        match class {
+            EDS_TABLE_FIELDS_COLL => {
+                for entry in fields.iter().skip(2).take(n) {
+                    let f_rec = list(item(list(entry)?, 0)?)?;
+                    let body = item(f_rec, 1)?;
+                    let fhead = attribute_header(body)?;
+                    let tail = vec![
+                        leaf("NameInDataSource", xml_text(string(item(f_rec, 2)?)?)),
+                        leaf("ReadOnly", bool_text(item(f_rec, 3)?)?),
+                        leaf("AllowNull", bool_text(item(f_rec, 4)?)?),
+                    ];
+                    let fprops = attribute_properties(body, true, tail, owner, context)?;
+                    children
+                        .children
+                        .push(el("Field").attr("uuid", fhead.uuid).child(fprops));
+                }
+            }
+            EDS_TABLE_FORMS_COLL | EDS_TABLE_TEMPLATES_COLL => {
+                let tag = if class == EDS_TABLE_FORMS_COLL {
+                    "Form"
+                } else {
+                    "Template"
+                };
+                let prefix = format!("{full_name}.{tag}.");
+                for entry in fields.iter().skip(2).take(n) {
+                    let u = atom(entry)?;
+                    let full = context
+                        .names
+                        .name(u)
+                        .ok_or_else(|| anyhow!("no name for {tag} {u}"))?;
+                    let short_name = full
+                        .strip_prefix(&prefix)
+                        .ok_or_else(|| anyhow!("{tag} {full} not owned by {full_name}"))?;
+                    children.children.push(leaf(tag, short_name));
+                }
+            }
+            EDS_TABLE_COMMANDS_COLL => {
+                for entry in fields.iter().skip(2).take(n) {
+                    let inner = item(list(item(list(entry)?, 0)?)?, 1)?;
+                    let body = item(list(inner)?, 3)?;
+                    children
+                        .children
+                        .push(super::objects::export::command(body, context)?);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(el("Table")
+        .attr("uuid", head.uuid)
+        .child(internal)
+        .child(properties)
+        .child(children))
 }
 
 pub(crate) fn names(row: &Brace) -> Result<ObjectNames> {
@@ -245,7 +577,7 @@ pub(crate) fn parse(text: &str) -> Result<Brace> {
         schema::MAX_VALUE_DEPTH,
     )?;
     let row = parse_row(text.as_bytes())?;
-    Record::from_brace(&row)?;
+    Record::from_brace_empty(&row)?;
     Ok(row)
 }
 
@@ -271,7 +603,7 @@ pub(crate) fn export_source(
     if record.head.uuid != expected_uuid {
         bail!("ExternalDataSource row identity differs");
     }
-    let result = write_document(&record.element(), version);
+    let result = write_document(&record.element(None)?, version);
     validate_source(result.as_bytes(), version)?;
     Ok((record.head.name, result))
 }

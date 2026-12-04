@@ -2250,6 +2250,7 @@ pub(crate) enum FormExtendedTooltipXmlProperty {
     HorizontalAlign,
     VerticalAlign,
     BorderColor,
+    Border,
     BackColor,
     Events,
 }
@@ -2298,6 +2299,7 @@ pub(crate) const FORM_EXTENDED_TOOLTIP_XML_ORDER: &[FormExtendedTooltipXmlProper
     // it co-occurs with no later property, so it closes the alignment/title
     // run immediately before the already-evidenced BackColor/Events tail.
     FormExtendedTooltipXmlProperty::BorderColor,
+    FormExtendedTooltipXmlProperty::Border,
     // A tooltip's `BackColor` closes its property block, immediately ahead of
     // `Events`.  Both native tooltips that carry one pin it from a different
     // side and neither is contradicted: one reads `TextColor`, `Title`,
@@ -2675,7 +2677,7 @@ impl FormControlBorderSchema {
                 Some(FormFieldSchema::OPTIONS_BASE_SLOT + top_level_offset)
             }
             "CalendarField" if top_level_offset == 0 => Some(FormFieldSchema::OPTIONS_BASE_SLOT),
-            "LabelDecoration" | "PictureDecoration" if top_level_offset == 0 => Some(18),
+            "LabelDecoration" | "PictureDecoration" | "ExtendedTooltip" if top_level_offset == 0 => Some(18),
             _ => None,
         }
     }
@@ -2705,7 +2707,8 @@ impl FormControlBorderSchema {
             | ("37", 60, "PictureField", 1, Some("4"), 24, Some("10")) => {
                 (13, FormControlBorderStyle::Single)
             }
-            ("12", 36, "LabelDecoration", 0, Some("0"), 9, Some("5")) => {
+            ("12", 36, "LabelDecoration", 0, Some("0"), 9, Some("5"))
+            | ("12", 34, "ExtendedTooltip", 0, Some("0"), 9, Some("5")) => {
                 (8, FormControlBorderStyle::WithoutBorder)
             }
             ("12", 36, "PictureDecoration", 0, Some("1"), 13, Some("4")) => {

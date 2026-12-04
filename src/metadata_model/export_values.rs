@@ -54,7 +54,8 @@ pub(crate) struct Header {
 
 pub(crate) fn header(node: &Brace) -> Result<Header> {
     let items = list(node)?;
-    if atom(item(items, 0)?)? != "3" || items.len() != 9 {
+    let version = atom(item(items, 0)?)?;
+    if !matches!(version, "0" | "1" | "2" | "3") || items.len() < 5 {
         bail!("not an md header: {}", short(node));
     }
     let identity = list(item(items, 1)?)?;
@@ -217,10 +218,22 @@ fn standard_attribute(
         reference_name(atom(item(reference, 1)?)?, names)?
     };
     let type_reduction = match values.get("3b10624f-1e3d-495d-8093-25225efc5313") {
-        // Rows before 8.3.27 do not store it: a catalog's owner denies, every
-        // other standard attribute transforms.
-        None if name == "Owner" => "Deny",
-        None => "TransformValues",
+        // Rows before 8.3.27 do not store it (or store `{"U"}`): a catalog's
+        // owner denies, every other standard attribute transforms.
+        None => {
+            if name == "Owner" {
+                "Deny"
+            } else {
+                "TransformValues"
+            }
+        }
+        Some(v) if v.as_list().and_then(|l| l.first()).and_then(Brace::as_str) == Some("U") => {
+            if name == "Owner" {
+                "Deny"
+            } else {
+                "TransformValues"
+            }
+        }
         Some(_) => match number(nested("3b10624f-1e3d-495d-8093-25225efc5313")?)? {
             0 => "TransformValues",
             2 => "Deny",
@@ -300,10 +313,13 @@ fn standard_attribute(
         ))
         .child(leaf(
             "xr:DataHistory",
-            code_text(
-                nested("9288a8ed-b259-46d0-a8e3-70d87956ff2d")?,
-                &[("DontUse", 0), ("Use", 1)],
-            )?,
+            match values.get("9288a8ed-b259-46d0-a8e3-70d87956ff2d") {
+                None => "Use",
+                Some(_) => code_text(
+                    nested("9288a8ed-b259-46d0-a8e3-70d87956ff2d")?,
+                    &[("DontUse", 0), ("Use", 1)],
+                )?,
+            },
         ))
         .child(leaf(
             "xr:MarkNegatives",

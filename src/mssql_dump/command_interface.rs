@@ -412,7 +412,7 @@ pub(super) fn parse_command_interface_command_name_field(
         return None;
     }
     match command_ref.as_slice() {
-        [_] if allow_bare_zero && code == "0" => Some(code.to_string()),
+        [_] if allow_bare_zero && !code.is_empty() => Some(code.to_string()),
         [_, uuid] if is_uuid_text(uuid.trim()) => Some(command_interface_command_name(
             code,
             uuid.trim(),

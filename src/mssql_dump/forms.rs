@@ -401,6 +401,9 @@ fn form_metadata_fields_and_extended_presentation_in_block<'a>(
 
 fn parse_form_use_purposes(value: Option<&str>) -> Option<Vec<&'static str>> {
     let fields = split_1c_braced_fields(value?, 0)?;
+    if matches!(fields.as_slice(), [count] if count.trim() == "0") {
+        return Some(Vec::new());
+    }
     let mut purposes = Vec::new();
     for field in fields.iter().skip(1) {
         let item_fields = split_1c_braced_fields(field, 0)?;
@@ -469,18 +472,22 @@ pub(super) fn format_form_source_xml(
     }
     xml.push_str(&format!(
         "\t\t\t<FormType>{}</FormType>\r\n\
-\t\t\t<IncludeHelpInContents>{}</IncludeHelpInContents>\r\n\
-\t\t\t<UsePurposes>\r\n",
+\t\t\t<IncludeHelpInContents>{}</IncludeHelpInContents>\r\n",
         form_type.xml_name(),
         xml_bool(properties.include_help_in_contents)
     ));
-    for purpose in &properties.use_purposes {
-        xml.push_str(&format!(
-            "\t\t\t\t<v8:Value xsi:type=\"app:ApplicationUsePurpose\">{}</v8:Value>\r\n",
-            escape_xml_element_text(purpose)
-        ));
+    if properties.use_purposes.is_empty() {
+        xml.push_str("\t\t\t<UsePurposes/>\r\n");
+    } else {
+        xml.push_str("\t\t\t<UsePurposes>\r\n");
+        for purpose in &properties.use_purposes {
+            xml.push_str(&format!(
+                "\t\t\t\t<v8:Value xsi:type=\"app:ApplicationUsePurpose\">{}</v8:Value>\r\n",
+                escape_xml_element_text(purpose)
+            ));
+        }
+        xml.push_str("\t\t\t</UsePurposes>\r\n");
     }
-    xml.push_str("\t\t\t</UsePurposes>\r\n");
     if source_version == InfobaseConfigSourceVersion::V2_21 {
         xml.push_str(
             "\t\t\t<UseInInterfaceCompatibilityMode>Any</UseInInterfaceCompatibilityMode>\r\n",

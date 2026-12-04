@@ -952,6 +952,8 @@ pub(super) fn with_v85_only_events_by_identifier(mut xml: String) -> String {
     xml
 }
 
+const FORM_ON_CHANGE_UUID: &str = "fe115cc8-9e33-4684-a166-bd5136fe7a9f";
+
 /// The class uuid every form item's `{id, uuid}` identity carries.
 const FORM_ITEM_IDENTITY_UUID: &str = "02023637-7868-4a5f-8576-835a76e0c9ba";
 
@@ -1782,6 +1784,7 @@ pub(super) struct FormExtendedTooltip {
     pub(super) text_color: Option<String>,
     pub(super) back_color: Option<String>,
     pub(super) border_color: Option<String>,
+    pub(super) border: Option<FormControlBorder>,
     pub(super) font_xml: Option<String>,
     pub(super) title: Option<FormExtendedTooltipTitle>,
     pub(super) title_height: Option<String>,
@@ -1819,6 +1822,7 @@ impl FormExtendedTooltip {
             || self.text_color.is_some()
             || self.back_color.is_some()
             || self.border_color.is_some()
+            || self.border.is_some()
             || self.font_xml.is_some()
             || self.title.is_some()
             || self.title_height.is_some()
@@ -4287,7 +4291,7 @@ pub(super) fn form_event_name_from_identifier(identifier: &str) -> Option<&'stat
         // Platform event identifiers, not infobase metadata object identifiers.
         "3b644f4f-055f-4808-bdc6-a50ce895e4d9" => Some("NewWriteProcessing"),
         "e91128e6-621d-4dc8-b12e-bd65aeb37e2d" => Some("OnUpdateUserSettingSetAtServer"),
-        "fe115cc8-9e33-4684-a166-bd5136fe7a9f" => Some("OnChange"),
+        FORM_ON_CHANGE_UUID => Some("OnChange"),
         // Six more platform event identifiers, each read off the native
         // "1С:Управление торговлей" 11.5.27.75 tree: the platform names the
         // event whose handler our decoder already emits verbatim beside the
@@ -8313,7 +8317,19 @@ fn form_dynamic_list_main_table_auto_fields(
     if let Some(alias) = &main_table_alias
         && form_dynamic_list_reference_alias_loses_key(selection, alias, reference_name)
     {
-        return Some(BTreeSet::new());
+        if declarations.and_then(|index| index.declares_table(&base_table)) != Some(true) {
+            return Some(BTreeSet::new());
+        }
+        // Native 8.5 still exposes these main-table fields with a renamed Ref,
+        // including in a query without a WHERE clause.
+        candidates.retain(|name| match kind {
+            "Catalog" => matches!(name.as_str(), "ПометкаУдаления" | "DeletionMark"),
+            "Document" => matches!(
+                name.as_str(),
+                "ПометкаУдаления" | "DeletionMark" | "Дата" | "Date" | "Проведен" | "Posted"
+            ),
+            _ => false,
+        });
     }
     let mut fields = BTreeSet::new();
     for name in candidates {
@@ -22834,6 +22850,7 @@ pub(super) fn parse_form_child_item_extended_tooltip(
         tooltip.border_color = options
             .get(FormExtendedTooltipSchema::BORDER_COLOR_OPTION_SLOT)
             .and_then(|field| parse_form_control_color(field.trim(), object_refs));
+        tooltip.border = parse_form_control_border("12", nested, "ExtendedTooltip", 0, Some("0"));
         tooltip.width = extract_form_dimension(&nested, schema.width_slot());
         tooltip.auto_max_width = match nested
             .get(schema.auto_max_width_slot())
@@ -23847,7 +23864,8 @@ pub(super) fn parse_form_child_item_event_identifier(
         .map(|(value, _)| value)
         .unwrap_or_else(|| field.to_string());
     let identifier = identifier.trim();
-    if !names_events && is_uuid_text(identifier) {
+    // OnChange belongs to the table even when its DataPath is absent.
+    if !names_events && identifier != FORM_ON_CHANGE_UUID && is_uuid_text(identifier) {
         return Some(identifier.to_string());
     }
     match identifier {
@@ -23887,7 +23905,7 @@ pub(super) fn parse_form_child_item_event_identifier(
         "c676f87f-6c33-4dba-aad8-0526726d1bcf" => Some("OnHover".to_string()),
         "9d59f117-9183-4044-be98-829c9cd48754" => Some("MultipleValuesAdd".to_string()),
         "147fd867-8f22-4463-939d-4b48c5860c89" => Some("OnSelectedRowsSetChange".to_string()),
-        "fe115cc8-9e33-4684-a166-bd5136fe7a9f" => Some("OnChange".to_string()),
+        FORM_ON_CHANGE_UUID => Some("OnChange".to_string()),
         "97365900-eadf-4dfd-a9aa-fbb9ecabd079" => Some("OnGetDataAtServer".to_string()),
         "BeforeAddRow" => Some("BeforeAddRow".to_string()),
         "2391e7b8-7235-45d7-ab7e-6ff3dc086396" => Some("BeforeAddRow".to_string()),
@@ -30179,6 +30197,7 @@ pub(super) fn form_table_standard_command_suffix(uuid: &str) -> Option<&'static 
         "403bc6e6-b98e-4181-9f43-9c75cbbf82cf" => Some("Refresh"),
         "62ff963c-9426-43af-bb23-1d2ef3a9a0c1" => Some("AddOrderItem"),
         "4a817da0-5797-4e16-906f-02fb869e1873" => Some("GroupFilterItems"),
+        "03022d03-1986-4dc4-93c2-03d995332357" => Some("DeselectAll"),
         "51c99108-107c-43e1-8918-e48835bf2495" => Some("SelectAll"),
         "c0519548-2a9a-44de-a25e-faf01e089d4d" => Some("Find"),
         "44ad3ec9-f3c2-4913-9224-5f9fb6418743" => Some("CancelSearch"),
@@ -33095,8 +33114,8 @@ fn format_form_control_colors_xml(item: &FormChildItem, indent: usize) -> String
     xml
 }
 
-fn format_form_control_border_xml(item: &FormChildItem, indent: usize) -> String {
-    let Some(border) = item.control_border else {
+fn format_form_control_border_xml(border: Option<FormControlBorder>, indent: usize) -> String {
+    let Some(border) = border else {
         return String::new();
     };
     let tab = "\t".repeat(indent);
@@ -34413,7 +34432,7 @@ pub(super) fn format_form_child_item_xml(
                 xml_bool(enable_drag)
             ));
         }
-        xml.push_str(&format_form_control_border_xml(item, indent + 1));
+        xml.push_str(&format_form_control_border_xml(item.control_border, indent + 1));
         if let Some(show_current_date) = item.show_current_date {
             xml.push_str(&format!(
                 "{tab}\t<ShowCurrentDate>{}</ShowCurrentDate>\r\n",
@@ -34597,7 +34616,7 @@ pub(super) fn format_form_child_item_xml(
                 escape_xml_text(border_color)
             ));
         }
-        xml.push_str(&format_form_control_border_xml(item, indent + 1));
+        xml.push_str(&format_form_control_border_xml(item.control_border, indent + 1));
     }
     if item.wrap == Some(false) {
         xml.push_str(&format!("{tab}\t<Wrap>false</Wrap>\r\n"));
@@ -35151,7 +35170,7 @@ pub(super) fn format_form_child_item_xml(
                 if password_mode { "true" } else { "false" }
             ));
         }
-        xml.push_str(&format_form_control_border_xml(item, indent + 1));
+        xml.push_str(&format_form_control_border_xml(item.control_border, indent + 1));
         if let Some(border_color) = &item.border_color {
             xml.push_str(&format!(
                 "{tab}\t<BorderColor>{}</BorderColor>\r\n",
@@ -35474,7 +35493,7 @@ pub(super) fn format_form_child_item_xml(
                     escape_xml_text(border_color)
                 ));
             }
-            xml.push_str(&format_form_control_border_xml(item, indent + 1));
+            xml.push_str(&format_form_control_border_xml(item.control_border, indent + 1));
             if let Some(file_drag_mode) = item.file_drag_mode {
                 xml.push_str(&format!(
                     "{tab}\t<FileDragMode>{}</FileDragMode>\r\n",
@@ -35832,7 +35851,7 @@ pub(super) fn format_form_child_item_xml(
     // before `BorderColor` once), never the reverse, and nothing but
     // `ContextMenu`, `ExtendedTooltip` and `Events` follows it.
     if item.tag == "LabelDecoration" {
-        xml.push_str(&format_form_control_border_xml(item, indent + 1));
+        xml.push_str(&format_form_control_border_xml(item.control_border, indent + 1));
     }
     // `AutoShowOpenButtonMode` stands immediately ahead of
     // `ChoiceHistoryOnInput`: on the ten items UT 11.5.27.75 writes it, the five
@@ -37129,6 +37148,7 @@ fn format_form_extended_tooltip_property_xml(
                 )
             })
             .unwrap_or_default(),
+        FormExtendedTooltipXmlProperty::Border => format_form_control_border_xml(tooltip.border, indent),
         FormExtendedTooltipXmlProperty::Font => tooltip
             .font_xml
             .as_ref()

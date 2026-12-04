@@ -1014,15 +1014,15 @@ fn apply_complex_settings_view_mode(
     edits: &mut XmlEdits<'_>,
     table: usize,
     item: &FormItemFactsV8_5_1,
-) -> Result<()> {
+) -> Result<bool> {
     let Some(Node::List(members)) = item.record.get(58 + item.prefix_offset) else {
-        return Ok(());
+        return Ok(false);
     };
     if members.len() != 3
         || members[0].as_leaf() != Some("\"#\"")
         || members[1].as_leaf() != Some(COMPLEX_SETTINGS_VIEW_MODE_TYPE)
     {
-        return Ok(());
+        return Ok(false);
     }
     let value = match members[2].as_leaf() {
         Some("0") => "Show",
@@ -1035,7 +1035,8 @@ fn apply_complex_settings_view_mode(
         table,
         "ComplexSettingsViewMode",
         &format!("<ComplexSettingsViewMode>{value}</ComplexSettingsViewMode>\r\n"),
-    )
+    )?;
+    Ok(true)
 }
 
 /// The events 8.5 lets a usual group handle, by the identifier its event
@@ -1214,7 +1215,14 @@ fn apply_rules(
     if let Some(item) = item {
         match tag.as_str() {
             "Table" if item.revision == "73" => {
-                apply_complex_settings_view_mode(edits, element, item)?
+                if !apply_complex_settings_view_mode(edits, element, item)? {
+                    ensure_user_settings_view_mode(edits, element)?;
+                }
+                // A native 8.5.1.1343 import/save round-trip changes only
+                // tail member 2 between omitted (0) and explicit None (1).
+                if item.tail.get(2).and_then(Node::as_leaf) == Some("1") {
+                    add_simple(edits, element, "HierarchyPanelLocation", "None")?;
+                }
             }
             "UsualGroup" if item.bag_revision.as_deref() == Some("38") => {
                 if let Some(node) = item.bag_tail.get(4) {
@@ -1424,6 +1432,10 @@ fn upgrade_table(edits: &mut XmlEdits<'_>, table: usize) -> Result<()> {
             add_simple(edits, table, new, &value)?;
         }
     }
+    ensure_user_settings_view_mode(edits, table)
+}
+
+fn ensure_user_settings_view_mode(edits: &mut XmlEdits<'_>, table: usize) -> Result<()> {
     let user_settings = child_text(edits, table, "DataPath")?
         .is_some_and(|(_, path)| path.ends_with(".UserSettings"));
     if user_settings && child_text(edits, table, "ComplexSettingsViewMode")?.is_none() {

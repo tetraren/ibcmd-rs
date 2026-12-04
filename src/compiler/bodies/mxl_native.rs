@@ -46,6 +46,7 @@ const DRAWING_LINE_KIND: &str = "b7438842-27cc-42a3-846f-2250cd9c1bc3";
 const REFERENCE_VALUE_TYPE: &str = "3031edd8-c3df-47b2-98ca-47f628d4ec18";
 const STRUCTURE_VALUE_TYPE: &str = "4238019d-7e49-4fc9-91db-b6b951d5cf8e";
 const ARRAY_VALUE_TYPE: &str = "51e7a0d2-530b-11d4-b98a-008048da3034";
+const PALETTE_COLORS_NS: &str = "http://v8.1c.ru/8.1/data/ui/colors/palette";
 const WEB_COLORS_NS: &str = "http://v8.1c.ru/8.1/data/ui/colors/web";
 const WINDOWS_COLORS_NS: &str = "http://v8.1c.ru/8.1/data/ui/colors/windows";
 const CURRENT_CONFIG_NS: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
@@ -317,6 +318,16 @@ fn parse_dom(xml: &[u8]) -> Result<Node> {
                     .pop()
                     .ok_or_else(|| anyhow!("SpreadsheetDocument XML closes an unopened element"))?;
                 node.span.1 = reader.buffer_position() as usize;
+                // A palette QName usually inherits its prefix from the document.
+                if node.name.ends_with("Color")
+                    && let Some((prefix, _)) = node.text.trim().split_once(':')
+                    && node.own_namespace(prefix).is_none()
+                    && stack.iter().rev().find_map(|parent| parent.own_namespace(prefix))
+                        == Some(PALETTE_COLORS_NS)
+                {
+                    node.attributes
+                        .push((format!("xmlns:{prefix}"), PALETTE_COLORS_NS.to_owned()));
+                }
                 match stack.last_mut() {
                     Some(parent) => parent.children.push(node),
                     None => root = Some(node),
@@ -2325,6 +2336,13 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
             bail!("colour {spelled} has no writer");
         };
         match namespace {
+            Some(PALETTE_COLORS_NS) => {
+                let code = super::form_native::PALETTE_COLORS_8_5_1
+                    .iter()
+                    .find_map(|&(candidate, code)| (candidate == name).then_some(code))
+                    .ok_or_else(|| anyhow!("unknown 8.5 palette colour {name}"))?;
+                Ok((format!("{{4,4,{{{code}}},5}}"), None))
+            }
             Some(WEB_COLORS_NS) => {
                 let code = web_color_code(name)
                     .ok_or_else(|| anyhow!("web colour {name} has no stored code"))?;
@@ -3090,6 +3108,7 @@ fn web_color_code(name: &str) -> Option<u32> {
         "RoyalBlue" => 121,
         "SaddleBrown" => 122,
         "Silver" => 128,
+        "SkyBlue" => 129,
         "SlateBlue" => 130,
         "SlateGray" => 131,
         "SteelBlue" => 134,

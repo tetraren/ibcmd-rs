@@ -352,6 +352,11 @@ impl OutputWriter {
         Self::build(threads, DEFAULT_BUDGET_BYTES, Some(sink))
     }
 
+    /// A single-writer-thread OutputWriter sending all files to `sink` with bounded backpressure.
+    pub(crate) fn single_thread_to_sink(sink: Arc<dyn FileSink>) -> Self {
+        Self::build(1, DEFAULT_BUDGET_BYTES, Some(sink))
+    }
+
     /// `folder` exists already (the export's output folder): folders below it
     /// are created level by level from it.
     pub(crate) fn with_existing_folder(self, folder: &Path) -> Self {

@@ -10761,7 +10761,7 @@ fn locate_moxel_style_ref_palette_in(
     let mut candidates = Vec::new();
     for (start, count_field) in fields.iter().enumerate() {
         // A canonical positive count is a scalar of digits with no leading
-        // zero, and the run's first slot is `{3, kind, payload}`.
+        // zero. The first slot is a colour tuple (four members for the 8.5 palette).
         let count = match shapes.map(|shapes| shapes.shapes[start].scalar_usize()) {
             Some(Err(()) | Ok(Some(0))) => continue,
             Some(Ok(Some(count))) => count,
@@ -10776,7 +10776,7 @@ fn locate_moxel_style_ref_palette_in(
             continue;
         }
         if !root_shape_allows(shapes, start + 1, |shape| {
-            shape.len == 3 && shape.leads_with(3)
+            (shape.len == 3 && shape.leads_with(3)) || (shape.len == 4 && shape.leads_with(4))
         }) {
             continue;
         }
@@ -10908,6 +10908,10 @@ pub(super) fn parse_moxel_style_ref_slot(
     object_refs: &BTreeMap<String, String>,
 ) -> Option<Option<String>> {
     let fields = split_1c_braced_fields(text, 0)?;
+    if fields.len() == 4 && fields[0].trim() == "4" {
+        return super::form::layout_8_5_1::palette_color_8_5_1(text)
+            .map(|name| Some(name.to_owned()));
+    }
     if fields.len() != 3 || fields.first()?.trim() != "3" {
         return None;
     }
@@ -11285,6 +11289,7 @@ pub(super) fn parse_moxel_web_color(value: &str) -> Option<String> {
         121 => "RoyalBlue",
         122 => "SaddleBrown",
         128 => "Silver",
+        129 => "SkyBlue",
         130 => "SlateBlue",
         // `Reports/ОценкаРискаНалоговойПроверки/Templates/МакетОтчета` carries
         // `131` as its only kind-2 slot and publishes `SlateGray` five times

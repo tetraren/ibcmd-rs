@@ -39220,7 +39220,7 @@ fn format_role_rights_top_level_object_hides_plain_false_rights_matching_set_for
                     name: "Update".to_string(),
                     value: false,
                     restrictions: vec![RoleRightRestriction {
-                        field: None,
+                        fields: Vec::new(),
                         condition: "ГДЕ\r\nЛОЖЬ".to_string(),
                     }],
                 },
@@ -39301,7 +39301,7 @@ fn format_role_rights_omits_plain_false_rights_for_restriction_only_top_level_ob
                     name: "Read".to_string(),
                     value: false,
                     restrictions: vec![RoleRightRestriction {
-                        field: None,
+                        fields: Vec::new(),
                         condition: "ГДЕ ИСТИНА".to_string(),
                     }],
                 },
@@ -39340,7 +39340,7 @@ fn format_role_rights_omits_plain_false_rights_when_only_view_input_by_string_ar
                     name: "Read".to_string(),
                     value: false,
                     restrictions: vec![RoleRightRestriction {
-                        field: None,
+                        fields: Vec::new(),
                         condition: "ГДЕ ИСТИНА".to_string(),
                     }],
                 },

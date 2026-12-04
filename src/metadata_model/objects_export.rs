@@ -673,6 +673,25 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
     };
     let mut position = 0;
     for slot in layout.slots {
+        if position >= owner_record.len() && compat < Compat(8, 3, 12) {
+            match *slot {
+                Slot::Modern(_) | Slot::Since8_5_1(_) | Slot::Const(_) | Slot::Nil => continue,
+                Slot::Code("DataHistory", _) => {
+                    walk.properties
+                        .insert("DataHistory", leaf("DataHistory", "DontUse"));
+                    continue;
+                }
+                Slot::Flag(
+                    name @ ("UpdateDataHistoryImmediatelyAfterWrite"
+                    | "ExecuteAfterWriteDataHistoryVersionProcessing"
+                    | "IncludeConfigurationExtensions"),
+                ) => {
+                    walk.properties.insert(name, leaf(name, "false"));
+                    continue;
+                }
+                _ => {}
+            }
+        }
         decode_slot(
             slot,
             owner_record,
@@ -826,7 +845,7 @@ fn decode_slot(
                 old
             };
             let stored = number(value)?;
-            if stored != expected {
+            if stored != expected && !(compat < Compat(8, 3, 12) && stored < expected) {
                 bail!("record version {stored}, the compatibility mode stores {expected}");
             }
         }
@@ -1169,10 +1188,11 @@ fn attribute(
                 "FullTextSearch",
                 leaf("FullTextSearch", code_text(item(record, 3)?, USE)?),
             );
-            tail.insert(
-                "DataHistory",
-                leaf("DataHistory", code_text(item(record, 4)?, USE)?),
-            );
+            let data_history = match record.get(4) {
+                Some(v) => code_text(v, USE)?,
+                None => "Use",
+            };
+            tail.insert("DataHistory", leaf("DataHistory", data_history));
         }
         AttributeWrapper::Hierarchical(_) | AttributeWrapper::HierarchicalModern(_) => {
             indexing(item(record, 2)?)?;
@@ -1184,10 +1204,11 @@ fn attribute(
                 "FullTextSearch",
                 leaf("FullTextSearch", code_text(item(record, 4)?, USE)?),
             );
-            tail.insert(
-                "DataHistory",
-                leaf("DataHistory", code_text(item(record, 5)?, USE)?),
-            );
+            let data_history = match record.get(5) {
+                Some(v) => code_text(v, USE)?,
+                None => "Use",
+            };
+            tail.insert("DataHistory", leaf("DataHistory", data_history));
         }
         AttributeWrapper::Addressing(_) => {
             indexing(item(record, 2)?)?;
@@ -1202,16 +1223,18 @@ fn attribute(
                 "FullTextSearch",
                 leaf("FullTextSearch", code_text(item(record, 4)?, USE)?),
             );
-            tail.insert(
-                "DataHistory",
-                leaf("DataHistory", code_text(item(record, 5)?, USE)?),
-            );
+            let data_history = match record.get(5) {
+                Some(v) => code_text(v, USE)?,
+                None => "Use",
+            };
+            tail.insert("DataHistory", leaf("DataHistory", data_history));
         }
         AttributeWrapper::Flag(_) => {
-            tail.insert(
-                "DataHistory",
-                leaf("DataHistory", code_text(item(record, 2)?, USE)?),
-            );
+            let data_history = match record.get(2) {
+                Some(v) => code_text(v, USE)?,
+                None => "Use",
+            };
+            tail.insert("DataHistory", leaf("DataHistory", data_history));
         }
     }
     let mut ordered = Vec::with_capacity(tail_order.len());
@@ -1465,7 +1488,7 @@ pub(crate) fn command(body: &Brace, context: &ExportContext) -> Result<Element> 
     let identity = list(item(fields, 1)?)?;
     let uuid = atom(item(identity, 1)?)?;
     let record = list(item(fields, 2)?)?;
-    if atom(item(record, 0)?)? != "9" {
+    if !matches!(atom(item(record, 0)?)?, "7" | "8" | "9") {
         bail!("not a command record: {}", short(item(fields, 2)?));
     }
     let head = header(item(record, 9)?)?;
@@ -1507,7 +1530,10 @@ pub(crate) fn command(body: &Brace, context: &ExportContext) -> Result<Element> 
         .child(leaf("Shortcut", shortcut(item(record, 5)?)?))
         .child(leaf(
             "OnMainServerUnavalableBehavior",
-            code_text(item(record, 12)?, &[("Auto", 0)])?,
+            match record.get(12) {
+                Some(v) => code_text(v, &[("Auto", 0)])?,
+                None => "Auto",
+            },
         ));
     Ok(el("Command").attr("uuid", uuid).child(properties))
 }

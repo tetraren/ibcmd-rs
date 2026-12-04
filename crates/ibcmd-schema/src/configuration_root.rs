@@ -9,6 +9,7 @@ const CHILD_XML_ORDER: &[&str] = &[
     "StyleItem",
     "Style",
     "CommonPicture",
+    "Interface",
     "SessionParameter",
     "Role",
     "CommonTemplate",
@@ -204,12 +205,12 @@ mod tests {
             "IntegrationService",
         ];
         let current = child_xml_order();
-        assert_eq!(current.len(), prior.len() + 1);
+        assert_eq!(current.len(), prior.len() + 2);
         assert_eq!(
             current
                 .iter()
                 .copied()
-                .filter(|kind| *kind != crate::external_data_source::KIND)
+                .filter(|kind| *kind != crate::external_data_source::KIND && *kind != "Interface")
                 .collect::<Vec<_>>(),
             prior
         );
@@ -226,7 +227,9 @@ mod tests {
         let (ws, _) = child_xml_kind(crate::websocket_client::WebSocketClientLayout::KIND).unwrap();
         assert_eq!(current[ws - 1], "WSReference");
         assert_eq!(current[ws + 1], "EventSubscription");
-        assert_eq!(child_xml_kind("Interface"), None);
+        let (iface, _) = child_xml_kind("Interface").unwrap();
+        assert_eq!(current[iface - 1], "CommonPicture");
+        assert_eq!(current[iface + 1], "SessionParameter");
         assert_eq!(child_xml_kind("Unproved435"), None);
         assert_eq!(child_xml_kind("externaldatasource"), None);
     }

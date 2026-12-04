@@ -194,7 +194,10 @@ fn decode_plain(
     // same way: 21 and 24 spreadsheets of the same two configurations, 19 of
     // the first's 21 byte-identical read so.
     let language = required_list(&fields[3], "MOXCEL language descriptor")?;
-    let short_language_record = matches!(fields[2].as_token(), Some("8" | "9"));
+    let short_language_record = fields[2]
+        .as_token()
+        .and_then(|token| token.parse::<u32>().ok())
+        .is_some_and(|revision| revision <= 9);
     let language_shape_ok = language.len() >= 5
         && required_token(&language[3], "MOXCEL language count")
             .ok()

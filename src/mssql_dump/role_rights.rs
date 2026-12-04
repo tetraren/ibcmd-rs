@@ -47,7 +47,7 @@ pub(super) struct RoleRight {
 
 #[derive(Clone)]
 pub(super) struct RoleRightRestriction {
-    pub(super) field: Option<String>,
+    pub(super) fields: Vec<String>,
     pub(super) condition: String,
 }
 
@@ -95,7 +95,7 @@ pub(super) fn parse_role_rights_blob(
         .ok()?;
     let text = String::from_utf8(inflated).ok()?;
     let fields = split_1c_braced_fields(text.trim_start_matches('\u{feff}'), 0)?;
-    if fields.first()?.trim() != "10" {
+    if !matches!(fields.first().map(|s| s.trim()), Some("9" | "10")) {
         return None;
     }
     let object_fields = split_1c_braced_fields(fields.get(1)?, 0)?;
@@ -1126,7 +1126,7 @@ pub(super) fn parse_role_restriction_condition(
     let mut blocks = Vec::with_capacity(count);
     for block in wrapper.iter().skip(1) {
         let restriction = parse_role_restriction_block(block, field_refs, object_name)?;
-        if restriction.condition.is_empty() {
+        if restriction.condition.is_empty() && restriction.fields.is_empty() {
             continue;
         }
         blocks.push(restriction);
@@ -1146,16 +1146,22 @@ pub(super) fn parse_role_restriction_block(
         return None;
     }
     let (condition, _) = parse_1c_quoted_string_with_len(fields.get(1)?.trim())?;
-    let field = match fields.get(2).map(|field| field.trim()) {
-        None | Some("0") => None,
-        Some("1") => Some(parse_role_restriction_field(
-            fields.get(3)?,
+    let field_count = match fields.get(2).map(|field| field.trim()) {
+        None | Some("0") => 0usize,
+        Some(count_text) => count_text.parse::<usize>().ok()?,
+    };
+    let mut restriction_fields = Vec::with_capacity(field_count);
+    for idx in 0..field_count {
+        restriction_fields.push(parse_role_restriction_field(
+            fields.get(3 + idx)?,
             field_refs,
             object_name,
-        )?),
-        Some(_) => return None,
-    };
-    Some(RoleRightRestriction { field, condition })
+        )?);
+    }
+    Some(RoleRightRestriction {
+        fields: restriction_fields,
+        condition,
+    })
 }
 
 /// Resolves a restriction block's field payload to the field's name.
@@ -1271,6 +1277,18 @@ const ROLE_RIGHT_NAMES: &[(&str, &str)] = &[
         "AnalyticsSystemClient",
     ),
     ("07ef4641-f7da-417a-bd75-35c40a17c2f7", "Automation"),
+    (
+        "963624dc-9b02-4c20-a3f0-015ac64c6d81",
+        "SessionOSAuthenticationChange",
+    ),
+    (
+        "669fef9d-9d4c-4333-8237-66351429d935",
+        "SessionStandardAuthenticationChange",
+    ),
+    (
+        "aad14f33-8a70-48dd-acd1-a661fe5b4263",
+        "StandardAuthenticationChange",
+    ),
     // Named from the platform's own bytes, not inferred: Документооборот
     // КОРП 3.0.21.3's `Roles/АдминистраторСистемы` writes this uuid `1` while
     // the role's `setForNewObjects` is false, so the platform prints it -- and
@@ -1462,30 +1480,18 @@ pub(super) fn format_role_rights_xml(rights: &RoleRights) -> String {
             xml.push_str("</value>\r\n");
             for restriction in &right.restrictions {
                 xml.push_str("\t\t\t<restrictionByCondition>\r\n");
-                if let Some(field) = &restriction.field {
+                for field in &restriction.fields {
                     xml.push_str("\t\t\t\t<field>");
                     xml.push_str(&escape_xml_element_text(field));
                     xml.push_str("</field>\r\n");
                 }
-                xml.push_str("\t\t\t\t<condition>");
-                // Condition text is handed to `escape_xml_element_text`
-                // verbatim, and that escaper's single `\r\n` -> `\n`
-                // replacement is the platform's whole rule for it: once, not
-                // twice, and never a bare-`\r` pass. Measured on ERP УХ
-                // 3.2.12.6 (2026-08-25) by extracting role Rights elements
-                // (`<role uuid>.0`) and comparing their inflated bytes with
-                // the native `Ext/Rights.xml`. `Roles/ЧтениеПеремещенийОС`
-                // stores every condition line break as `\r\n` (3,196 of them,
-                // no `\r\r\n`) and native prints a bare `\n`;
-                // `Roles/ПросмотрТрансляции` stores 3,219 of its breaks as
-                // `\r\r\n` and native prints `\r\n` for each -- dropping one
-                // `\r`, keeping the other. One replacement maps both
-                // (`"\r\r\n"` -> `"\r\n"`); a second collapse, or a lone-`\r`
-                // pass, flattens the second case to `\n`. Four roles in the
-                // 2,118-role corpus carry `\r` in a native condition, all as
-                // `\r\n`; no native condition prints a lone `\r`.
-                xml.push_str(&escape_xml_element_text(&restriction.condition));
-                xml.push_str("</condition>\r\n\t\t\t</restrictionByCondition>\r\n");
+                if restriction.condition.is_empty() {
+                    xml.push_str("\t\t\t\t<condition/>\r\n\t\t\t</restrictionByCondition>\r\n");
+                } else {
+                    xml.push_str("\t\t\t\t<condition>");
+                    xml.push_str(&escape_xml_element_text(&restriction.condition));
+                    xml.push_str("</condition>\r\n\t\t\t</restrictionByCondition>\r\n");
+                }
             }
             xml.push_str("\t\t</right>\r\n");
         }

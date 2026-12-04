@@ -301,7 +301,7 @@ fn upgrade_root(items: Vec<Node>) -> Vec<Node> {
         .iter()
         .map(|value| parse_str_or_leaf(value))
         .collect::<Vec<_>>();
-    let new_rest = if matches!(old_root.as_str(), "37" | "38") && rest.len() >= 4 {
+    let new_rest = if matches!(old_root.as_str(), "36" | "37" | "38") && rest.len() >= 4 {
         let mut new_rest = rest[..4].to_vec();
         new_rest.extend_from_slice(&trailer[4..12]);
         new_rest.push(rest[2].clone());
@@ -498,12 +498,55 @@ fn learned_rule(
             && rule.tag == tag
             && rule.len == len
     };
-    [root, "42"].into_iter().find_map(|root| {
+    let roots: &[&str] = if matches!(root, "28" | "36") {
+        &[root, "37", "38", "42"]
+    } else {
+        &[root, "42"]
+    };
+    roots.iter().copied().find_map(|root| {
         LEARNED
             .iter()
             .find(|rule| matches(rule, root, slot))
             .or_else(|| LEARNED.iter().find(|rule| matches(rule, root, None)))
     })
+}
+
+/// Builds a `5007` ChoiceParameterLinks mirror from a `5004`/`5006` primary list.
+fn build_choice_parameter_links_mirror(primary: &[Node]) -> Option<Node> {
+    if primary.len() < 2 || !matches!(primary[0].as_leaf(), Some("5004" | "5006")) {
+        return None;
+    }
+    let count: usize = primary[1].as_leaf()?.parse().ok()?;
+    let mut out = Vec::with_capacity(primary.len() + count * 2);
+    out.push(Node::leaf("5007"));
+    out.push(primary[1].clone());
+    let mut cursor = 2usize;
+    for _ in 0..count {
+        let name = primary.get(cursor)?.clone();
+        cursor += 1;
+        let mode = primary.get(cursor)?;
+        let mode_str = mode.as_leaf()?;
+        cursor += 1;
+        let ref_nodes = match mode_str {
+            "1" => 1usize,
+            "2" => 2usize,
+            _ => return None,
+        };
+        if cursor + ref_nodes >= primary.len() {
+            return None;
+        }
+        out.push(name);
+        out.push(mode.clone());
+        for _ in 0..ref_nodes {
+            out.push(primary[cursor].clone());
+            cursor += 1;
+        }
+        out.push(primary[cursor].clone()); // value_change
+        cursor += 1;
+        out.push(Node::leaf("\"\""));
+        out.push(Node::leaf("\"\""));
+    }
+    (cursor == primary.len()).then_some(Node::List(out))
 }
 
 fn apply_learned(rule: &Learned, items: Vec<Node>) -> Vec<Node> {
@@ -518,6 +561,18 @@ fn apply_learned(rule: &Learned, items: Vec<Node>) -> Vec<Node> {
         }
     }
     items.extend(rule.tail.iter().map(|value| parse_str_or_leaf(value)));
+    if rule.new_tag == "36" && rule.tail.contains(&"{5007,0}") && items.len() > 64 {
+        if let Some(Node::List(links)) = items.get_mut(26) {
+            if matches!(links.first().and_then(Node::as_leaf), Some("5004" | "5006")) {
+                if links.first().and_then(Node::as_leaf) == Some("5004") {
+                    links[0] = Node::leaf("5006");
+                }
+                if let Some(mirror) = build_choice_parameter_links_mirror(links) {
+                    items[64] = mirror;
+                }
+            }
+        }
+    }
     items
 }
 
@@ -559,7 +614,9 @@ fn upgrade(
         items[0] = Node::leaf("4");
         items.extend([Node::leaf("0"), Node::leaf("0")]);
         items
-    } else if depth == 1 && matches!(own.as_str(), "37" | "38" | "42" | "46" | "48") {
+    } else if depth == 1
+        && matches!(own.as_str(), "28" | "36" | "37" | "38" | "42" | "46" | "48")
+    {
         upgrade_root(items)
     } else if own == "21" && is_item {
         upgrade_item(items)
@@ -576,6 +633,31 @@ fn upgrade(
         && matches!((own.as_str(), items.len()), ("1", 3) | ("4", 6))
     {
         upgrade_item_slot_20(items)
+    } else if matches!(root, "28" | "36")
+        && parent == Some("36")
+        && slot == Some(1)
+        && own == "1"
+        && items.len() == 2
+        && items[1].is("0")
+    {
+        let mut items = items;
+        items[0] = Node::leaf("3");
+        items
+    } else if matches!(root, "28" | "36") {
+        let mut stripped = items.clone();
+        if drop_default_visibility(&mut stripped) {
+            if let Some(rule) = learned_rule(root, parent, slot, &own, stripped.len()) {
+                apply_learned(rule, stripped)
+            } else if let Some(rule) = learned_rule(root, parent, slot, &own, items.len()) {
+                apply_learned(rule, items)
+            } else {
+                items
+            }
+        } else if let Some(rule) = learned_rule(root, parent, slot, &own, items.len()) {
+            apply_learned(rule, items)
+        } else {
+            items
+        }
     } else if let Some(rule) = learned_rule(root, parent, slot, &own, items.len()) {
         apply_learned(rule, items)
     } else {
@@ -589,11 +671,26 @@ fn upgrade(
     let Node::List(items) = this else {
         unreachable!()
     };
+    // Preserve the Form Attributes conditional-appearance tail verbatim (entries
+    // past the declared attribute count in container slot 3); layout-oriented
+    // rules (e.g. root-46 parent-"2" swaps) must not rewrite DCS binding chains.
+    let attrs_tail_start = if depth == 1 && slot == Some(3) {
+        items
+            .get(1)
+            .and_then(Node::as_leaf)
+            .and_then(|count| count.parse::<usize>().ok())
+            .and_then(|count| count.checked_add(2))
+    } else {
+        None
+    };
     Node::List(
         items
             .into_iter()
             .enumerate()
             .map(|(index, child)| {
+                if attrs_tail_start.is_some_and(|start| index >= start) {
+                    return child;
+                }
                 let slot_is = |slots: &[(&str, usize)]| {
                     kind.as_deref()
                         .is_some_and(|kind| slots.contains(&(kind, index)))
@@ -624,7 +721,7 @@ pub(super) fn upgrade_root_42_body(plain: &str) -> Option<String> {
     let root = items.get(1).and_then(tag)?.to_owned();
     let container_ok = match tag(&body) {
         Some("3") => matches!(root.as_str(), "38" | "42" | "46" | "48"),
-        Some("2") => root == "37",
+        Some("2") => matches!(root.as_str(), "28" | "36" | "37"),
         _ => false,
     };
     if !container_ok {

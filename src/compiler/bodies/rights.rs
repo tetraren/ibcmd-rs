@@ -307,7 +307,9 @@ fn native_rights(rights: &[RoleRightModel]) -> Result<NativeValue, RightsCodecEr
 
 fn validate_native(root: &NativeValue) -> Result<RoleRightsSummary, RightsCodecError> {
     let fields = exact_list(root, 7, "Role Rights root")?;
-    exact_token(&fields[0], "10", "Role Rights marker")?;
+    if !matches!(required_token(&fields[0], "Role Rights marker")?, "9" | "10") {
+        return Err(RightsCodecError::InvalidShape("Role Rights marker"));
+    }
     let objects = required_list(&fields[1], "Role Rights object table")?;
     let object_count = parse_count(objects.first(), "Role Rights object count")?;
     if objects.len() != object_count.saturating_add(1) {
@@ -363,11 +365,6 @@ fn validate_object_reference(value: &NativeValue) -> Result<(), RightsCodecError
     exact_token(&fields[0], "1", "Role Rights object reference marker")?;
     let uuid = required_token(&fields[1], "Role Rights object UUID")?;
     ObjectUuid::parse(uuid).map_err(|_| RightsCodecError::InvalidUuid(uuid.to_owned()))?;
-    if uuid == NIL_UUID {
-        return Err(RightsCodecError::InvalidShape(
-            "Role Rights object UUID is nil",
-        ));
-    }
     for field in &fields[2..] {
         match field {
             NativeValue::Token(value) => {

@@ -3051,7 +3051,9 @@ fn export_direct_storage_rows_to_source(
     foreign: Option<&ForeignReferences>,
     write_dump_info: bool,
 ) -> Result<StorageImageSourceExportReport> {
-    prepare_output_dir(output_dir, overwrite)?;
+    if OUTPUT_FILE_SINK.with(|sink| sink.borrow().is_none()) {
+        prepare_output_dir(output_dir, overwrite)?;
+    }
     // Reuses the same eligibility rule the streamed MSSQL pipeline uses
     // (`MssqlExportInventoryPlan::config_dump_info_eligible`,
     // `src/adapters/mssql_legacy.rs`) instead of re-deriving the
@@ -3096,9 +3098,27 @@ fn export_direct_storage_rows_to_source(
         .map(|failure| (failure.file_name, failure.message))
         .collect::<BTreeMap<_, _>>();
     let notes = export_entry_notes(&dumped.metadata_root_inventory, &dumped.source_assets);
+    let empty_asset_rows: BTreeSet<&str> = dumped
+        .source_assets
+        .affected_assets
+        .iter()
+        .filter(|asset| {
+            matches!(
+                asset.code.as_str(),
+                "source_asset.discovery.predefined_data_empty"
+                    | "source_asset.discovery.command_interface_empty"
+                    | "source_asset.discovery.help_empty"
+            )
+        })
+        .map(|asset| asset.source_row_id.as_str())
+        .collect();
 
-    let mut entries = Vec::with_capacity(records.len());
+    let is_partial = SOURCE_FILE_SELECTION.with(|selection| !selection.borrow().is_empty());
+    let mut entries = Vec::with_capacity(if is_partial { successful.len() + failed.len() } else { records.len() });
     for record in &records {
+        if is_partial && !successful.contains_key(&record.logical_name) && !failed.contains_key(&record.logical_name) {
+            continue;
+        }
         if let Some(message) = failed.get(&record.logical_name) {
             entries.push(StorageExportEntryReport::failed_packed(
                 record.logical_name.clone(),
@@ -3125,15 +3145,25 @@ fn export_direct_storage_rows_to_source(
             .collect::<Vec<_>>();
         let note = export_entry_note(notes.get(&record.logical_name), &outputs);
         if outputs.is_empty() {
-            entries.push(StorageExportEntryReport::opaque_packed(
-                record.logical_name.clone(),
-                record.logical_key.clone(),
-                record.part_count,
-                record.packed_bytes,
-                note.unwrap_or_else(|| {
-                    "no legacy family decoder recognized this storage entry".to_owned()
-                }),
-            ));
+            if note.is_none() && empty_asset_rows.contains(record.logical_name.as_str()) {
+                entries.push(StorageExportEntryReport::supported_packed(
+                    record.logical_name.clone(),
+                    record.logical_key.clone(),
+                    record.part_count,
+                    record.packed_bytes,
+                    Vec::new(),
+                ));
+            } else {
+                entries.push(StorageExportEntryReport::opaque_packed(
+                    record.logical_name.clone(),
+                    record.logical_key.clone(),
+                    record.part_count,
+                    record.packed_bytes,
+                    note.unwrap_or_else(|| {
+                        "no legacy family decoder recognized this storage entry".to_owned()
+                    }),
+                ));
+            }
         } else {
             let mut entry = StorageExportEntryReport::supported_packed(
                 record.logical_name.clone(),
@@ -3490,6 +3520,74 @@ fn dump_table_rows_with_collect_all_source_asset_diagnostics(
         false,
         None,
     )
+}
+
+thread_local! {
+    static SOURCE_FILE_SELECTION: std::cell::RefCell<Vec<PathBuf>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
+    static OUTPUT_FILE_SINK: std::cell::RefCell<Option<Arc<dyn FileSink>>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+/// Scope a custom [`FileSink`] on the caller thread for streaming exports without disk I/O.
+pub(crate) fn with_output_file_sink<T>(
+    sink: Arc<dyn FileSink>,
+    export: impl FnOnce() -> T,
+) -> T {
+    struct RestoreSink(Option<Arc<dyn FileSink>>);
+    impl Drop for RestoreSink {
+        fn drop(&mut self) {
+            OUTPUT_FILE_SINK.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+
+    let _restore = RestoreSink(OUTPUT_FILE_SINK.with(|previous| previous.replace(Some(sink))));
+    export()
+}
+
+pub(crate) fn current_output_file_sink() -> Option<Arc<dyn FileSink>> {
+    OUTPUT_FILE_SINK.with(|slot| slot.borrow().clone())
+}
+
+/// Scope the debug export on the caller thread. The parallel row writer receives
+/// the selected rows explicitly after all reference indexes have been built.
+pub(crate) fn with_source_file_selection<T>(
+    paths: Vec<PathBuf>,
+    export: impl FnOnce() -> T,
+) -> T {
+    struct RestoreSelection(Vec<PathBuf>);
+    impl Drop for RestoreSelection {
+        fn drop(&mut self) {
+            SOURCE_FILE_SELECTION.with(|paths| paths.replace(std::mem::take(&mut self.0)));
+        }
+    }
+
+    let _restore = RestoreSelection(SOURCE_FILE_SELECTION.with(|previous| previous.replace(paths)));
+    export()
+}
+
+fn context_row_selected(
+    context: &DumpRowContext<'_>,
+    row: &ConfigRow,
+    paths: &[PathBuf],
+) -> bool {
+    if paths.is_empty() {
+        return true;
+    }
+    let id = &row.file_name;
+    let primary_asset = context.source_assets.get(id).map(|asset| &asset.primary_path);
+    paths.iter().any(|want| {
+        primary_asset.is_some_and(|path| path == want || want.starts_with(path.with_extension("")))
+            || context.module_text_paths.get(id) == Some(want)
+            || context.form_refs.get(id).is_some_and(|form| &form.relative_path == want)
+            || context.template_refs.get(id).is_some_and(|template| &template.relative_path == want)
+            || context.body_owners.get(id).is_some_and(|owner| owner.object_path.with_extension("xml") == *want)
+            || (want == Path::new("Configuration.xml")
+                && context.metadata_texts_by_file_name.get(id.as_str()).is_some_and(|text|
+                    parse_configuration_header_uuid(&text.text).is_some()))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4036,12 +4134,48 @@ fn dump_table_rows_with_options_mode(
         }
     }
 
+    let model = if extension::active().is_none()
+        && extract_metadata_xml
+        && model_export::requested(false, false)
+    {
+        let plan = model_export::ModelPlan::new(&rows, metadata_texts, source_version);
+        let predefined_names = plan.predefined_body_file_names();
+        let predefined_rows: Vec<ConfigRow> = if predefined_names.is_empty() {
+            Vec::new()
+        } else {
+            rows.iter()
+                .filter(|r| predefined_names.contains(&r.file_name))
+                .cloned()
+                .collect()
+        };
+        let legacy = model_export::LegacyNames {
+            object_refs: &object_refs,
+            type_index: &type_index,
+            form_refs: &form_refs,
+            template_refs: &template_refs,
+        };
+        let complete = plan.names_from_rows_alone(metadata_texts);
+        model_export::ModelExport::build(
+            plan,
+            &rows,
+            metadata_texts,
+            &predefined_rows,
+            (!complete).then_some(&legacy),
+        )
+        .ok()
+    } else {
+        None
+    };
+
     // A row's own write error stays that row's: this path can go on past a
-    // failed row, so its files are written on the row's thread.
-    let output = OutputWriter::inline().with_existing_folder(output_dir);
+    // failed row, so its files are written on the row's thread unless a streaming sink is active.
+    let output = match OUTPUT_FILE_SINK.with(|sink| sink.borrow().clone()) {
+        Some(sink) => OutputWriter::single_thread_to_sink(sink),
+        None => OutputWriter::inline().with_existing_folder(output_dir),
+    };
     let context = DumpRowContext {
         output: &output,
-        model_export: None,
+        model_export: model.as_ref(),
         type_set_leaves: &type_set_leaves,
         output_dir,
         table,
@@ -4093,8 +4227,12 @@ fn dump_table_rows_with_options_mode(
         ),
         form_compatibility: form_compatibility_from_texts(metadata_texts, source_version),
     };
+    let paths = SOURCE_FILE_SELECTION.with(|selection| selection.borrow().clone());
+    let selected_rows = rows.iter()
+        .filter(|row| context_row_selected(&context, row, &paths))
+        .collect::<Vec<_>>();
     let dumped_rows = parallel::install(|| {
-        rows.par_iter()
+        selected_rows.par_iter()
             .map(|row| dump_table_row(&context, row))
             .collect::<Vec<_>>()
     })?;
@@ -4108,7 +4246,7 @@ fn dump_table_rows_with_options_mode(
     let mut source_asset_completeness = SourceAssetCompletenessReport::default();
     let mut metadata_extraction_diagnostics = BTreeMap::new();
     let mut failed_rows = Vec::new();
-    for (row, dumped) in rows.iter().zip(dumped_rows) {
+    for (row, dumped) in selected_rows.into_iter().zip(dumped_rows) {
         let dumped = match dumped {
             Ok(dumped) => dumped,
             Err(error) if continue_on_row_error => {
@@ -4174,7 +4312,7 @@ fn dump_table_rows_with_options_mode(
         source_assets.len() + source_asset_discovery_misses.len() + metadata_audit.misses.len(),
     );
 
-    if generate_config_dump_info {
+    if paths.is_empty() && generate_config_dump_info {
         // Every real compiler-produced full-snapshot CF carries a `versions`
         // service record (confirmed across the T1/T2/T3 native-evidence
         // corpora); a storage image without one is not presenting a
@@ -4326,6 +4464,7 @@ fn dump_table_rows_with_options_mode(
     } else {
         RootMetadataInventoryReport::default()
     };
+    output.finish()?;
     Ok(DumpedTable {
         rows: manifests,
         failed_rows,
@@ -7036,11 +7175,16 @@ struct FlowchartScheme {
 }
 
 struct FlowchartPrintParameters {
+    paper: Option<String>,
+    page_orientation: Option<&'static str>,
+    collate: Option<String>,
+    copies: Option<String>,
     top_margin: String,
     left_margin: String,
     bottom_margin: String,
     right_margin: String,
     black_and_white: bool,
+    paper_source: Option<String>,
     fit_page_mode: &'static str,
 }
 
@@ -7502,10 +7646,21 @@ fn parse_flowchart_scheme(
             return None;
         }
     }
-    if values.len() != 6 {
-        return None;
-    }
+    let paper = values.remove(&0);
+    let page_orientation = match values.remove(&1).as_deref() {
+        None => None,
+        Some("1") => Some("Portrait"),
+        Some("2") => Some("Landscape"),
+        Some(_) => return None,
+    };
+    let collate = values.remove(&3);
+    let copies = values.remove(&4);
+    let paper_source = values.remove(&15);
     let print_parameters = FlowchartPrintParameters {
+        paper,
+        page_orientation,
+        collate,
+        copies,
         top_margin: values.remove(&6)?,
         left_margin: values.remove(&7)?,
         bottom_margin: values.remove(&8)?,
@@ -7515,11 +7670,15 @@ fn parse_flowchart_scheme(
             "1" => true,
             _ => return None,
         },
+        paper_source,
         fit_page_mode: match values.remove(&16)?.as_str() {
             "0" => "Auto",
             _ => return None,
         },
     };
+    if !values.is_empty() {
+        return None;
+    }
     Some(FlowchartScheme {
         back_color,
         grid_enabled,
@@ -8633,20 +8792,51 @@ fn format_business_process_flowchart_xml(flowchart: &BusinessProcessFlowchart) -
         escape_xml_element_text(&scheme.grid_vertical_step),
     ));
     let print = &scheme.print_parameters;
+    xml.push_str("\t<PrintParameters>\r\n");
+    if let Some(paper) = &print.paper {
+        xml.push_str(&format!(
+            "\t\t<Paper xsi:type=\"xs:decimal\">{}</Paper>\r\n",
+            escape_xml_element_text(paper)
+        ));
+    }
+    if let Some(orientation) = print.page_orientation {
+        xml.push_str(&format!(
+            "\t\t<PageOrientation>{orientation}</PageOrientation>\r\n"
+        ));
+    }
+    if let Some(collate) = &print.collate {
+        xml.push_str(&format!(
+            "\t\t<Collate xsi:type=\"xs:decimal\">{}</Collate>\r\n",
+            escape_xml_element_text(collate)
+        ));
+    }
+    if let Some(copies) = &print.copies {
+        xml.push_str(&format!(
+            "\t\t<Copies>{}</Copies>\r\n",
+            escape_xml_element_text(copies)
+        ));
+    }
     xml.push_str(&format!(
-        "\t<PrintParameters>\r\n\
-\t\t<TopMargin>{}</TopMargin>\r\n\
+        "\t\t<TopMargin>{}</TopMargin>\r\n\
 \t\t<LeftMargin>{}</LeftMargin>\r\n\
 \t\t<BottomMargin>{}</BottomMargin>\r\n\
 \t\t<RightMargin>{}</RightMargin>\r\n\
-\t\t<BlackAndWhite>{}</BlackAndWhite>\r\n\
-\t\t<FitPageMode>{}</FitPageMode>\r\n\
-\t</PrintParameters>\r\n",
+\t\t<BlackAndWhite>{}</BlackAndWhite>\r\n",
         escape_xml_element_text(&print.top_margin),
         escape_xml_element_text(&print.left_margin),
         escape_xml_element_text(&print.bottom_margin),
         escape_xml_element_text(&print.right_margin),
         xml_bool(print.black_and_white),
+    ));
+    if let Some(paper_source) = &print.paper_source {
+        xml.push_str(&format!(
+            "\t\t<PaperSource xsi:type=\"xs:decimal\">{}</PaperSource>\r\n",
+            escape_xml_element_text(paper_source)
+        ));
+    }
+    xml.push_str(&format!(
+        "\t\t<FitPageMode>{}</FitPageMode>\r\n\
+\t</PrintParameters>\r\n",
         print.fit_page_mode,
     ));
     // A scheme with no items at all closes `<Items/>` in one element.
@@ -12061,7 +12251,7 @@ const RAW_GENERATED_TYPE_SCHEMAS: &[RawGeneratedTypeSchema] = &[
         }],
     },
     RawGeneratedTypeSchema {
-        object_codes: &[6],
+        object_codes: &[5, 6],
         conditions: &[
             RawGeneratedTypeCondition::HeaderIndex(7),
             RawGeneratedTypeCondition::FieldUuidRange(1, 6),
@@ -12082,7 +12272,7 @@ const RAW_GENERATED_TYPE_SCHEMAS: &[RawGeneratedTypeSchema] = &[
         ],
     },
     RawGeneratedTypeSchema {
-        object_codes: &[16],
+        object_codes: &[14, 16],
         conditions: &[],
         slots: &[
             RawGeneratedTypeSlot {
@@ -12100,8 +12290,8 @@ const RAW_GENERATED_TYPE_SCHEMAS: &[RawGeneratedTypeSchema] = &[
         ],
     },
     RawGeneratedTypeSchema {
-        object_codes: &[30],
-        conditions: &[],
+        object_codes: &[28, 30],
+        conditions: &[RawGeneratedTypeCondition::HeaderIndex(1)],
         slots: &[
             RawGeneratedTypeSlot {
                 field_index: 3,
@@ -12130,8 +12320,8 @@ const RAW_GENERATED_TYPE_SCHEMAS: &[RawGeneratedTypeSchema] = &[
         ],
     },
     RawGeneratedTypeSchema {
-        object_codes: &[36, 37],
-        conditions: &[],
+        object_codes: &[32, 36, 37],
+        conditions: &[RawGeneratedTypeCondition::HeaderIndex(12)],
         slots: &[
             RawGeneratedTypeSlot {
                 field_index: 1,
@@ -12156,8 +12346,8 @@ const RAW_GENERATED_TYPE_SCHEMAS: &[RawGeneratedTypeSchema] = &[
         ],
     },
     RawGeneratedTypeSchema {
-        object_codes: &[40],
-        conditions: &[],
+        object_codes: &[37, 40],
+        conditions: &[RawGeneratedTypeCondition::HeaderIndex(9)],
         slots: &[
             RawGeneratedTypeSlot {
                 field_index: 1,
@@ -12213,7 +12403,7 @@ const RAW_GENERATED_TYPE_SCHEMAS: &[RawGeneratedTypeSchema] = &[
         }],
     },
     RawGeneratedTypeSchema {
-        object_codes: &[56, 57],
+        object_codes: &[53, 56, 57],
         conditions: &[],
         slots: &[
             RawGeneratedTypeSlot {
@@ -12267,7 +12457,7 @@ const RAW_GENERATED_TYPE_SCHEMAS: &[RawGeneratedTypeSchema] = &[
     },
     RawGeneratedTypeSchema {
         object_codes: &[28],
-        conditions: &[],
+        conditions: &[RawGeneratedTypeCondition::FieldUuid(1)],
         slots: &[RawGeneratedTypeSlot {
             field_index: 9,
             generated_type: "AccumulationRegisterRecordSet",
@@ -12308,7 +12498,7 @@ const RAW_GENERATED_TYPE_SCHEMAS: &[RawGeneratedTypeSchema] = &[
         ],
     },
     RawGeneratedTypeSchema {
-        object_codes: &[33],
+        object_codes: &[32, 33],
         conditions: &[RawGeneratedTypeCondition::HeaderIndex(1)],
         slots: &[
             RawGeneratedTypeSlot {
@@ -12334,7 +12524,7 @@ const RAW_GENERATED_TYPE_SCHEMAS: &[RawGeneratedTypeSchema] = &[
         ],
     },
     RawGeneratedTypeSchema {
-        object_codes: &[34],
+        object_codes: &[32, 34],
         conditions: &[
             RawGeneratedTypeCondition::HeaderIndex(13),
             RawGeneratedTypeCondition::FieldUuidRange(1, 12),
@@ -12476,7 +12666,7 @@ fn push_indexed_generated_type_slots(
             slot.field_index,
             slot.generated_type,
             name,
-            raw_generated_type_dcs_policy(object_code, slot.field_index),
+            raw_generated_type_dcs_policy(object_code, slot.field_index, slot.generated_type),
         );
     }
 }
@@ -12626,10 +12816,16 @@ fn generated_type_dcs_policy(category: Option<&str>) -> GeneratedTypeDcsPolicy {
     }
 }
 
-fn raw_generated_type_dcs_policy(object_code: u32, field_index: usize) -> GeneratedTypeDcsPolicy {
+fn raw_generated_type_dcs_policy(
+    object_code: u32,
+    field_index: usize,
+    generated_type: &str,
+) -> GeneratedTypeDcsPolicy {
+    if generated_type == "Characteristic" {
+        return GeneratedTypeDcsPolicy::TypeSet;
+    }
     match (object_code, field_index) {
         (0, 1) => GeneratedTypeDcsPolicy::KeepId,
-        (34, 9) => GeneratedTypeDcsPolicy::TypeSet,
         _ => GeneratedTypeDcsPolicy::Type,
     }
 }
@@ -46215,6 +46411,9 @@ fn prepare_output_dir(path: &Path, overwrite: bool) -> Result<()> {
 }
 
 fn count_output_files(path: &Path) -> Result<usize> {
+    if OUTPUT_FILE_SINK.with(|sink| sink.borrow().is_some()) {
+        return Ok(0);
+    }
     WalkDir::new(path)
         .into_iter()
         .try_fold(0_usize, |count, entry| {

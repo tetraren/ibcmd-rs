@@ -517,11 +517,14 @@ pub(super) fn metadata_source_for_object_fields(
             Some(("CommonTemplate", "CommonTemplates"))
         }
         4 if header_index == Some(1) => Some(("CommonPicture", "CommonPictures")),
+        5 if header_index == Some(7) => Some(("Sequence", "Sequences")),
         5 => Some(("CommonAttribute", "CommonAttributes")),
         6 if header_index == Some(1) => Some(("Role", "Roles")),
         6 => Some(("Sequence", "Sequences")),
+        7 if header_index == Some(2) => Some(("Interface", "Interfaces")),
         9 => Some(("CommonCommand", "CommonCommands")),
         12 if header_index == Some(1) => Some(("CommonModule", "CommonModules")),
+        14 if header_index == Some(1) => Some(("Constant", "Constants")),
         14 => Some(("FilterCriterion", "FilterCriteria")),
         16 if header_index == Some(3) && fields.len() == 12 => {
             Some(("DataProcessor", "DataProcessors"))
@@ -529,6 +532,7 @@ pub(super) fn metadata_source_for_object_fields(
         16 => Some(("Constant", "Constants")),
         17 => Some(("DataProcessor", "DataProcessors")),
         19 => Some(("Report", "Reports")),
+        20 if header_index == Some(1) => Some(("Subsystem", "Subsystems")),
         20 if header_index == Some(5) => Some(("Enum", "Enums")),
         20 if header_index == Some(3) => Some(("Report", "Reports")),
         // Discriminator 21 is shared between the register families and
@@ -551,17 +555,24 @@ pub(super) fn metadata_source_for_object_fields(
         22 if field_is_unsigned_integer(fields.get(1)) => {
             Some(("AccountingRegister", "AccountingRegisters"))
         }
-        26 => Some(("DocumentJournal", "DocumentJournals")),
+        25 | 26 => Some(("DocumentJournal", "DocumentJournals")),
+        28 if header_index == Some(1) => Some(("BusinessProcess", "BusinessProcesses")),
         28 => Some(("AccumulationRegister", "AccumulationRegisters")),
         30 => Some(("BusinessProcess", "BusinessProcesses")),
+        32 if header_index == Some(1) => Some(("Task", "Tasks")),
+        32 if header_index == Some(12) => Some(("ExchangePlan", "ExchangePlans")),
+        32 if header_index == Some(13) => {
+            Some(("ChartOfCharacteristicTypes", "ChartsOfCharacteristicTypes"))
+        }
         32 => Some(("ChartOfAccounts", "ChartsOfAccounts")),
         33 if header_index == Some(1) => Some(("Task", "Tasks")),
         33 => Some(("InformationRegister", "InformationRegisters")),
         34 => Some(("ChartOfCharacteristicTypes", "ChartsOfCharacteristicTypes")),
         35 => Some(("ChartOfCalculationTypes", "ChartsOfCalculationTypes")),
+        37 if header_index == Some(9) => Some(("Document", "Documents")),
         36 | 37 => Some(("ExchangePlan", "ExchangePlans")),
         40 => Some(("Document", "Documents")),
-        56 | 57 => Some(("Catalog", "Catalogs")),
+        53 | 56 | 57 => Some(("Catalog", "Catalogs")),
         _ => None,
     }
 }

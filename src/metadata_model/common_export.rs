@@ -34,7 +34,10 @@ use crate::metadata_model::xml::Element;
 /// Decodes one stored row of a common kind into the object's element.
 pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result<Element> {
     if kind == "ExternalDataSource" {
-        return crate::metadata_model::external_data_source::decode(row);
+        return crate::metadata_model::external_data_source::decode_with_context(row, context);
+    }
+    if kind == "Table" {
+        return crate::metadata_model::external_data_source::decode_table(row, context);
     }
     let root = list(row)?;
     if atom(item(root, 0)?)? != "1" {
@@ -61,6 +64,7 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
             crate::metadata_model::websocket_client::WebSocketClient::from_brace(row)?.to_xml()
         }
         "WebService" => web_service(root, names),
+        "Interface" => interface_object(payload),
         other => bail!("{other} is not a common kind"),
     }
 }
@@ -530,7 +534,11 @@ fn common_command(payload: &Brace, context: &ExportContext) -> Result<Element> {
     let names = &context.names;
     let fields = record(payload, "2", "CommonCommand")?;
     let body = list(item(fields, 1)?)?;
-    let details = record(item(body, 2)?, "9", "CommonCommand")?;
+    let details_node = item(body, 2)?;
+    let details = list(details_node)?;
+    if !matches!(atom(item(details, 0)?)?, "7" | "8" | "9") {
+        bail!("not a CommonCommand record: {}", short(details_node));
+    }
     let head = header(item(details, 9)?)?;
     let properties = header_properties(&head)?
         .child(leaf("Group", command_group_text(item(details, 7)?, names)?))
@@ -553,11 +561,14 @@ fn common_command(payload: &Brace, context: &ExportContext) -> Result<Element> {
             PARAMETER_USE_MODES,
         )?)
         .child(flag("ModifiesData", item(details, 10)?)?)
-        .child(coded(
-            "OnMainServerUnavalableBehavior",
-            item(details, 12)?,
-            MAIN_SERVER_UNAVAILABLE_BEHAVIORS,
-        )?);
+        .child(match details.get(12) {
+            Some(v) => coded(
+                "OnMainServerUnavalableBehavior",
+                v,
+                MAIN_SERVER_UNAVAILABLE_BEHAVIORS,
+            )?,
+            None => leaf("OnMainServerUnavalableBehavior", "Auto"),
+        });
     Ok(object("CommonCommand", &head.uuid).child(properties))
 }
 
@@ -708,8 +719,24 @@ fn xdto_package_item(value_type: &str, value: String) -> Element {
 /// reuse,max age},1,{<operations>,K,{{1,<header>,<type>,nillable,
 /// transactioned,"procedure",lock mode},1,{<parameters>,L,{{0,<header>,
 /// <type>,nillable,direction},0}...}}...}}`
+fn interface_object(payload: &Brace) -> Result<Element> {
+    let fields = record(payload, "7", "Interface")?;
+    let head = header(item(fields, 2)?)?;
+    // Stored as `{7,1,<header>,1}` in 8.3.10 where Switchable exports as `false`.
+    let switchable = match fields.get(3).and_then(Brace::as_atom) {
+        Some("0") => "true",
+        _ => "false",
+    };
+    let properties = header_properties(&head)?.child(leaf("Switchable", switchable));
+    Ok(object("Interface", &head.uuid).child(properties))
+}
+
 fn web_service(root: &[Brace], names: &NameIndex) -> Result<Element> {
-    let fields = record(item(root, 1)?, "4", "WebService")?;
+    let payload = item(root, 1)?;
+    let fields = list(payload)?;
+    if !matches!(atom(item(fields, 0)?)?, "3" | "4") {
+        bail!("not a WebService record: {}", short(payload));
+    }
     let head = header(item(fields, 2)?)?;
     // The XML lists the packages the service names, then the namespaces.
     let mut packages = el("XDTOPackages");
@@ -739,8 +766,14 @@ fn web_service(root: &[Brace], names: &NameIndex) -> Result<Element> {
         .child(text("Namespace", item(fields, 1)?)?)
         .child(packages)
         .child(text("DescriptorFileName", item(fields, 4)?)?)
-        .child(coded("ReuseSessions", item(fields, 6)?, REUSE_SESSIONS)?)
-        .child(leaf("SessionMaxAge", atom(item(fields, 7)?)?));
+        .child(match fields.get(6) {
+            Some(v) => coded("ReuseSessions", v, REUSE_SESSIONS)?,
+            None => leaf("ReuseSessions", "DontUse"),
+        })
+        .child(match fields.get(7) {
+            Some(v) => leaf("SessionMaxAge", atom(v)?),
+            None => leaf("SessionMaxAge", "20"),
+        });
     let mut children = el("ChildObjects");
     for stored in only_collection(root, WEB_OPERATIONS)? {
         let operation = list(stored)?;
@@ -818,6 +851,7 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
             );
         }
         "StyleItem" => header(item(fields, 3)?)?,
+        "Interface" => header(item(fields, 2)?)?,
         "CommandGroup" => header(item(fields, 6)?)?,
         "CommonCommand" => header(item(list(item(list(item(fields, 1)?)?, 2)?)?, 9)?)?,
         "WSReference" => {

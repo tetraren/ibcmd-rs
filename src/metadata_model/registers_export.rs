@@ -262,6 +262,11 @@ fn field(
                 continue;
             }
             Tail::Flag(name) => flag(name, item(record, position)?)?,
+            Tail::Code("DataHistory", table) if position >= record.len() => {
+                let _ = table;
+                elements.push(leaf("DataHistory", "Use"));
+                continue;
+            }
             Tail::Code(name, table) => code(name, item(record, position)?, table)?,
             Tail::Reference(name) => reference(name, item(record, position)?, context)?,
         };
@@ -294,6 +299,11 @@ fn field_in_order(
                 continue;
             }
             Tail::Flag(name) => (*name, flag(name, item(record, position)?)?),
+            Tail::Code("DataHistory", table) if position >= record.len() => {
+                let _ = table;
+                by_name.insert("DataHistory", leaf("DataHistory", "Use"));
+                continue;
+            }
             Tail::Code(name, table) => (*name, code(name, item(record, position)?, table)?),
             Tail::Reference(name) => (*name, reference(name, item(record, position)?, context)?),
         };
@@ -435,7 +445,7 @@ fn command(stored: &Brace, context: &ExportContext) -> Result<Element> {
     let identity = list(item(fields, 1)?)?;
     let uuid = atom(item(identity, 1)?)?;
     let record = list(item(fields, 2)?)?;
-    if atom(item(record, 0)?)? != "9" {
+    if !matches!(atom(item(record, 0)?)?, "7" | "8" | "9") {
         bail!("not a command record: {}", short(item(fields, 2)?));
     }
     let head = header(item(record, 9)?)?;
@@ -474,11 +484,10 @@ fn command(stored: &Brace, context: &ExportContext) -> Result<Element> {
         .child(localized_element("ToolTip", item(record, 3)?)?)
         .child(picture(item(record, 1)?, context)?)
         .child(leaf("Shortcut", shortcut(item(record, 5)?)?))
-        .child(code(
-            "OnMainServerUnavalableBehavior",
-            item(record, 12)?,
-            &[("Auto", 0)],
-        )?);
+        .child(match record.get(12) {
+            Some(v) => code("OnMainServerUnavalableBehavior", v, &[("Auto", 0)])?,
+            None => leaf("OnMainServerUnavalableBehavior", "Auto"),
+        });
     Ok(el("Command").attr("uuid", uuid).child(properties))
 }
 
@@ -587,15 +596,18 @@ fn information_register(row: &Brace, context: &ExportContext) -> Result<Element>
             row.slot(32)?,
         )?)
         .child(localized_element("Explanation", row.slot(33)?)?)
-        .child(code("DataHistory", row.slot(36)?, DATA_HISTORY)?)
-        .child(flag(
-            "UpdateDataHistoryImmediatelyAfterWrite",
-            row.slot(37)?,
-        )?)
-        .child(flag(
-            "ExecuteAfterWriteDataHistoryVersionProcessing",
-            row.slot(38)?,
-        )?);
+        .child(match row.owner.get(36) {
+            Some(v) => code("DataHistory", v, DATA_HISTORY)?,
+            None => leaf("DataHistory", "DontUse"),
+        })
+        .child(match row.owner.get(37) {
+            Some(v) => flag("UpdateDataHistoryImmediatelyAfterWrite", v)?,
+            None => leaf("UpdateDataHistoryImmediatelyAfterWrite", "false"),
+        })
+        .child(match row.owner.get(38) {
+            Some(v) => flag("ExecuteAfterWriteDataHistoryVersionProcessing", v)?,
+            None => leaf("ExecuteAfterWriteDataHistoryVersionProcessing", "false"),
+        });
     let plain_tail = [
         Tail::Code("Indexing", INDEXING),
         Tail::Code("FullTextSearch", FULL_TEXT_SEARCH),

@@ -810,20 +810,43 @@ fn export_extension_records_to_source(
         let _ = context.extended_compatibility_mode();
     }
     let logical_records = records.len() + refused.len();
-    let exported = export_direct_storage_rows_to_source(
-        rows,
-        records,
-        source_profile,
-        physical_entries,
-        output_dir,
-        overwrite,
-        source_version,
-        // The extended configuration is resolved through this module's
-        // ExtensionContext base provider, not through the .cfe export's
-        // foreign references.
-        None,
-        write_dump_info,
-    );
+    let outer_sink = super::current_output_file_sink();
+    let mem_store = outer_sink
+        .as_ref()
+        .map(|_| std::sync::Arc::new(MemoryFileStore::new(output_dir.to_path_buf())));
+    let exported = if let Some(store) = &mem_store {
+        super::with_output_file_sink(
+            std::sync::Arc::clone(store) as std::sync::Arc<dyn super::FileSink>,
+            || {
+                export_direct_storage_rows_to_source(
+                    rows,
+                    records,
+                    source_profile,
+                    physical_entries,
+                    output_dir,
+                    overwrite,
+                    source_version,
+                    None,
+                    write_dump_info,
+                )
+            },
+        )
+    } else {
+        export_direct_storage_rows_to_source(
+            rows,
+            records,
+            source_profile,
+            physical_entries,
+            output_dir,
+            overwrite,
+            source_version,
+            // The extended configuration is resolved through this module's
+            // ExtensionContext base provider, not through the .cfe export's
+            // foreign references.
+            None,
+            write_dump_info,
+        )
+    };
     let context = active();
     drop(guard);
     let mut report = exported?;
@@ -852,12 +875,23 @@ fn export_extension_records_to_source(
             ));
         }
         if entry.disposition == StorageExportDisposition::Supported {
-            if let Err(error) = adjust_form_files(output_dir, entry, &context, &original_payloads)
-                .and_then(|()| {
-                    adjust_predefined_files(output_dir, entry, &context, &original_payloads)
-                })
-            {
-                fail_outputs(output_dir, entry, error);
+            if let Err(error) = adjust_form_files(
+                mem_store.as_deref(),
+                output_dir,
+                entry,
+                &context,
+                &original_payloads,
+            )
+            .and_then(|()| {
+                adjust_predefined_files(
+                    mem_store.as_deref(),
+                    output_dir,
+                    entry,
+                    &context,
+                    &original_payloads,
+                )
+            }) {
+                fail_outputs(mem_store.as_deref(), output_dir, entry, error);
                 continue;
             }
         }
@@ -866,9 +900,12 @@ fn export_extension_records_to_source(
         {
             continue;
         }
-        if let Err(error) = project_outputs(output_dir, entry, &context) {
-            fail_outputs(output_dir, entry, error);
+        if let Err(error) = project_outputs(mem_store.as_deref(), output_dir, entry, &context) {
+            fail_outputs(mem_store.as_deref(), output_dir, entry, error);
         }
+    }
+    if let (Some(outer), Some(store)) = (outer_sink, mem_store) {
+        store.flush_to(&*outer)?;
     }
     entries.extend(refused);
     report.storage = StorageExportReport::from_parts(
@@ -880,12 +917,109 @@ fn export_extension_records_to_source(
     Ok(report)
 }
 
-fn fail_outputs(output_dir: &Path, entry: &mut StorageExportEntryReport, error: anyhow::Error) {
+struct MemoryFileStore {
+    base_dir: std::path::PathBuf,
+    files: std::sync::Mutex<BTreeMap<String, Vec<u8>>>,
+}
+
+impl MemoryFileStore {
+    fn new(base_dir: std::path::PathBuf) -> Self {
+        Self {
+            base_dir,
+            files: std::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn key(&self, path: &Path) -> String {
+        let rel = path.strip_prefix(&self.base_dir).unwrap_or(path);
+        rel.to_string_lossy().replace('\\', "/")
+    }
+
+    fn read(&self, output: &str) -> Result<Vec<u8>> {
+        let key = output.replace('\\', "/");
+        self.files
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+            .cloned()
+            .with_context(|| format!("failed to read {output}"))
+    }
+
+    fn write(&self, output: &str, bytes: Vec<u8>) {
+        let key = output.replace('\\', "/");
+        self.files
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key, bytes);
+    }
+
+    fn remove(&self, output: &str) {
+        let key = output.replace('\\', "/");
+        self.files
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&key);
+    }
+
+    fn flush_to(&self, sink: &dyn super::FileSink) -> Result<()> {
+        let files = std::mem::take(&mut *self.files.lock().unwrap_or_else(|p| p.into_inner()));
+        for (rel, bytes) in files {
+            sink.accept(&self.base_dir.join(&rel), &bytes)?;
+        }
+        Ok(())
+    }
+}
+
+impl super::FileSink for MemoryFileStore {
+    fn accept(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        let key = self.key(path);
+        self.files
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key, bytes.to_vec());
+        Ok(())
+    }
+}
+
+fn read_output_bytes(mem: Option<&MemoryFileStore>, output_dir: &Path, output: &str) -> Result<Vec<u8>> {
+    if let Some(store) = mem {
+        store.read(output)
+    } else {
+        let path = output_dir.join(output);
+        std::fs::read(&path).with_context(|| format!("failed to read {output}"))
+    }
+}
+
+fn write_output_bytes(
+    mem: Option<&MemoryFileStore>,
+    output_dir: &Path,
+    output: &str,
+    bytes: &[u8],
+) -> Result<()> {
+    if let Some(store) = mem {
+        store.write(output, bytes.to_vec());
+        Ok(())
+    } else {
+        let path = output_dir.join(output);
+        std::fs::write(&path, bytes).with_context(|| format!("failed to write {output}"))
+    }
+}
+
+fn fail_outputs(
+    mem: Option<&MemoryFileStore>,
+    output_dir: &Path,
+    entry: &mut StorageExportEntryReport,
+    error: anyhow::Error,
+) {
     entry.disposition = StorageExportDisposition::Failed;
     entry.message = Some(format!("{error:#}"));
     for output in std::mem::take(&mut entry.outputs) {
         // An approximate form or projection is never left as a successful output.
-        let _ = std::fs::remove_file(output_dir.join(output));
+        if let Some(store) = mem {
+            store.remove(&output);
+        } else {
+            let _ = std::fs::remove_file(output_dir.join(output));
+        }
     }
 }
 
@@ -1114,6 +1248,7 @@ const SCHEMA_NAMESPACE_DECLARATION: &str =
 /// The state column of an adopted owner's predefined items is not an ordinary
 /// predefined-data property. Restore its XML after the shared body converter.
 fn adjust_predefined_files(
+    mem: Option<&MemoryFileStore>,
     output_dir: &Path,
     entry: &StorageExportEntryReport,
     context: &ExtensionContext,
@@ -1135,12 +1270,10 @@ fn adjust_predefined_files(
         if !output.replace('\\', "/").ends_with("/Ext/Predefined.xml") {
             continue;
         }
-        let path = output_dir.join(output);
-        let xml =
-            std::fs::read_to_string(&path).with_context(|| format!("failed to read {output}"))?;
+        let bytes = read_output_bytes(mem, output_dir, output)?;
+        let xml = String::from_utf8(bytes).with_context(|| format!("{output} is not UTF-8"))?;
         let projected = crate::extension::predefined::rewrite(&xml, &states)?;
-        std::fs::write(&path, projected.as_bytes())
-            .with_context(|| format!("failed to write {output}"))?;
+        write_output_bytes(mem, output_dir, output, projected.as_bytes())?;
     }
     Ok(())
 }
@@ -1153,6 +1286,7 @@ fn adjust_predefined_files(
 /// their call types are written with the form itself
 /// (`form_extension::form_adoption`).
 fn adjust_form_files(
+    mem: Option<&MemoryFileStore>,
     output_dir: &Path,
     entry: &StorageExportEntryReport,
     context: &ExtensionContext,
@@ -1170,8 +1304,7 @@ fn adjust_form_files(
         if !normalized.ends_with("/Ext/Form.xml") {
             continue;
         }
-        let path = output_dir.join(output);
-        let bytes = std::fs::read(&path).with_context(|| format!("failed to read {output}"))?;
+        let bytes = read_output_bytes(mem, output_dir, output)?;
         let text = String::from_utf8(bytes).with_context(|| format!("{output} is not UTF-8"))?;
         let mut adjusted = text.clone();
         if let Some(upgraded) = form::upgrade_items(&adjusted) {
@@ -1191,8 +1324,7 @@ fn adjust_form_files(
             adjusted = without_schema_namespace(&adjusted);
         }
         if adjusted != text {
-            std::fs::write(&path, adjusted.as_bytes())
-                .with_context(|| format!("failed to write {output}"))?;
+            write_output_bytes(mem, output_dir, output, adjusted.as_bytes())?;
         }
     }
     Ok(())
@@ -1218,6 +1350,7 @@ fn without_schema_namespace(text: &str) -> String {
 
 /// Rewrites the object XML files one storage row produced.
 fn project_outputs(
+    mem: Option<&MemoryFileStore>,
     output_dir: &Path,
     entry: &StorageExportEntryReport,
     context: &ExtensionContext,
@@ -1226,8 +1359,7 @@ fn project_outputs(
         if !output.ends_with(".xml") {
             continue;
         }
-        let path = output_dir.join(output);
-        let bytes = std::fs::read(&path).with_context(|| format!("failed to read {output}"))?;
+        let bytes = read_output_bytes(mem, output_dir, output)?;
         let text = String::from_utf8(bytes).with_context(|| format!("{output} is not UTF-8"))?;
         if !text.contains("<MetaDataObject") {
             continue;
@@ -1235,8 +1367,7 @@ fn project_outputs(
         let projected = project_object_xml(&text, context)
             .with_context(|| format!("failed to project {output}"))?;
         if projected != text {
-            std::fs::write(&path, projected.as_bytes())
-                .with_context(|| format!("failed to write {output}"))?;
+            write_output_bytes(mem, output_dir, output, projected.as_bytes())?;
         }
     }
     Ok(())

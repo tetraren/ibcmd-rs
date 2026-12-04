@@ -1216,12 +1216,24 @@ pub(super) fn source_asset_discovery_misses(
         if !file_names.contains(help_id.as_str()) {
             continue;
         }
-        let parsed = rows_by_file_name
+        let help_bytes = rows_by_file_name
             .get(help_id.as_str())
-            .and_then(|row| row.binary_bytes().ok())
-            .is_some_and(|bytes| parse_help_blob_pages(&bytes).is_some());
+            .and_then(|row| row.binary_bytes().ok());
+        let parsed = help_bytes
+            .as_deref()
+            .is_some_and(|bytes| parse_help_blob_pages(bytes).is_some());
         if !parsed {
-            misses.insert(help_id, "form_help_decoder_failed".to_string());
+            let empty_help = help_bytes
+                .as_deref()
+                .is_some_and(is_empty_help_blob);
+            misses.insert(
+                help_id,
+                if empty_help {
+                    "help_empty".to_string()
+                } else {
+                    "form_help_decoder_failed".to_string()
+                },
+            );
         }
     }
     for (uuid, template_ref) in template_refs {
@@ -1681,6 +1693,10 @@ pub(super) fn source_assets_from_metadata_text_inner(
                 primary_path: object_path.join("Ext").join("WSDefinition.xml"),
                 kind: SourceAssetKind::WsDefinition,
             }),
+            "Interface" => Some(SourceAsset {
+                primary_path: object_path.join("Ext").join("Interface.bin"),
+                kind: SourceAssetKind::InflatedBinary,
+            }),
             _ => None,
         };
         if let Some(asset) = asset {
@@ -1827,7 +1843,18 @@ pub(super) fn source_assets_from_metadata_text_inner(
                 }
             }
         } else if is_preferred_help {
-            misses.insert((*body_id).to_string(), "help_decoder_failed".to_string());
+            let empty_help = body_row
+                .binary_bytes()
+                .ok()
+                .is_some_and(|help_bytes| is_empty_help_blob(&help_bytes));
+            misses.insert(
+                (*body_id).to_string(),
+                if empty_help {
+                    "help_empty".to_string()
+                } else {
+                    "help_decoder_failed".to_string()
+                },
+            );
         }
     }
 
@@ -3695,6 +3722,22 @@ pub(super) fn format_accumulation_register_aggregates_xml(
     Ok(xml)
 }
 
+pub(super) fn is_empty_help_blob(bytes: &[u8]) -> bool {
+    let Ok(inflated) = inflate_raw_deflate(bytes) else {
+        return false;
+    };
+    let Ok(text) = String::from_utf8(inflated) else {
+        return false;
+    };
+    let Some(fields) = split_1c_braced_fields(text.trim_start_matches('\u{feff}'), 0) else {
+        return false;
+    };
+    fields.first().map(|s| s.trim()) == Some("5")
+        && fields.get(1).map(|s| s.trim()) == Some("0")
+        && fields.get(2).is_none_or(|s| s.trim() == "0")
+        && fields.len() <= 3
+}
+
 pub(super) fn parse_help_blob_pages(bytes: &[u8]) -> Option<Vec<HelpPage>> {
     parse_help_blob(bytes).map(|help| help.pages)
 }
@@ -4232,11 +4275,16 @@ fn parse_predefined_data_blob_inner(
     let fields = split_1c_braced_fields(text, 0)?;
     let root_tag = fields.first()?.trim();
     let model = expected_model.or_else(|| {
-        PREDEFINED_DATA_SOURCE_MODELS
-            .iter()
-            .find_map(|(_, model)| (model.root_tag == root_tag).then_some(*model))
+        PREDEFINED_DATA_SOURCE_MODELS.iter().find_map(|(_, model)| {
+            (model.root_tag == root_tag
+                || (matches!(model.item_layout, PredefinedItemLayout::Calculation)
+                    && root_tag == "8"))
+                .then_some(*model)
+        })
     })?;
-    if root_tag != model.root_tag {
+    if root_tag != model.root_tag
+        && !(matches!(model.item_layout, PredefinedItemLayout::Calculation) && root_tag == "8")
+    {
         return None;
     }
 
@@ -4544,11 +4592,14 @@ fn parse_predefined_dynamic_flags(
 
 fn parse_predefined_ext_dimension_types(value: &str) -> Option<Vec<PredefinedExtDimensionType>> {
     let outer = split_1c_braced_fields(value, 0)?;
+    if outer.first()?.trim() == r#""U""# {
+        return Some(Vec::new());
+    }
     if outer.first()?.trim() != r##""#""## {
         return None;
     }
     let payload = split_1c_braced_fields(outer.get(2)?, 0)?;
-    if payload.first()?.trim() != "9" {
+    if !matches!(payload.first().map(|s| s.trim()), Some("8" | "9")) {
         return None;
     }
     let (schema, item_list) = parse_predefined_rowset_schema(payload.get(1)?, payload.get(2)?)?;
@@ -4613,8 +4664,10 @@ fn parse_calculation_predefined_item(
         parse_predefined_item_reference_list(predefined_rowset_item_value(&fields, schema, 7)?)?;
     let leading =
         parse_predefined_item_reference_list(predefined_rowset_item_value(&fields, schema, 8)?)?;
-    if parse_predefined_number_value(predefined_rowset_item_value(&fields, schema, 9)?)? != 0 {
-        return None;
+    match predefined_rowset_stored_value(&fields, schema, 9) {
+        None | Some(None) => {}
+        Some(Some(value)) if parse_predefined_number_value(value)? == 0 => {}
+        Some(Some(_)) => return None,
     }
 
     Some(PredefinedItem {
@@ -4634,18 +4687,21 @@ fn parse_calculation_predefined_item(
 
 fn parse_predefined_item_reference_list(value: &str) -> Option<Vec<String>> {
     let outer = split_1c_braced_fields(value, 0)?;
+    if outer.first()?.trim() == r#""U""# {
+        return Some(Vec::new());
+    }
     if outer.first()?.trim() != r##""#""## {
         return None;
     }
     let payload = split_1c_braced_fields(outer.get(2)?, 0)?;
-    if payload.first()?.trim() != "9" {
+    if !matches!(payload.first().map(|s| s.trim()), Some("8" | "9")) {
         return None;
     }
     let (schema, item_list) = parse_predefined_rowset_schema(payload.get(1)?, payload.get(2)?)?;
     if schema
         .columns
         .iter()
-        .any(|column| column.id != 1 || column.reference_uuid.is_some() || column.is_boolean)
+        .any(|column| !matches!(column.id, 1 | 2) || column.reference_uuid.is_some() || column.is_boolean)
     {
         return None;
     }
@@ -5160,7 +5216,7 @@ pub(super) fn format_help_xml(pages: &[HelpPage]) -> String {
 /// data has to spell out: the two flag collections in declaration order, and
 /// the chart of characteristic types its ext dimensions come from.
 pub(super) struct ChartOfAccountsPredefinedNames {
-    ext_dimension_types_owner: String,
+    ext_dimension_types_owner: Option<String>,
     accounting_flags: Vec<(String, String)>,
     ext_dimension_accounting_flags: Vec<(String, String)>,
 }
@@ -5171,10 +5227,7 @@ pub(super) fn chart_of_accounts_predefined_names(
     object_refs: &BTreeMap<String, String>,
 ) -> Result<ChartOfAccountsPredefinedNames> {
     let ext_dimension_types_owner =
-        crate::mssql_dump::refs::chart_of_accounts_ext_dimension_types_reference(text, object_refs)
-            .with_context(|| {
-                format!("chart of accounts {owner_uuid} does not name its ext dimension types")
-            })?;
+        crate::mssql_dump::refs::chart_of_accounts_ext_dimension_types_reference(text, object_refs);
     let named = |family: crate::mssql_dump::refs::ChartOfAccountsFlagFamily| {
         crate::mssql_dump::refs::chart_of_accounts_declared_flag_uuids(text, owner_uuid, family)
             .into_iter()
@@ -5473,6 +5526,10 @@ fn push_predefined_ext_dimension_types_xml(
         return Ok(());
     }
 
+    let ext_dimension_types_owner = chart_names
+        .ext_dimension_types_owner
+        .as_deref()
+        .ok_or_else(|| anyhow!("chart of accounts does not name its ext dimension types"))?;
     xml.push_str(&format!("{tab}<ExtDimensionTypes>\r\n"));
     for ext_dimension_type in ext_dimension_types {
         // Scoped to the chart's own `<ExtDimensionTypes>` owner: a predefined
@@ -5480,13 +5537,13 @@ fn push_predefined_ext_dimension_types_xml(
         // `23114858-dd43-4912-aa6c-cf52cfa4b660` under two charts of
         // characteristic types at once.
         let key = metadata_owner_value_reference_key(
-            &chart_names.ext_dimension_types_owner,
+            ext_dimension_types_owner,
             &ext_dimension_type.item_uuid,
         );
         let reference = predefined_item_refs.get(&key).with_context(|| {
             format!(
                 "missing predefined item reference for ext dimension type {} of {}",
-                ext_dimension_type.item_uuid, chart_names.ext_dimension_types_owner
+                ext_dimension_type.item_uuid, ext_dimension_types_owner
             )
         })?;
         xml.push_str(&format!(

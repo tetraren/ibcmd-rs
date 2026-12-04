@@ -237,7 +237,9 @@ pub fn decode_object(kind: &str, row: &Brace, context: &ExportContext) -> Result
         "CommonModule" | "CommonPicture" | "CommonTemplate" | "CommonCommand" | "CommandGroup"
         | "Role" | "XDTOPackage" | "StyleItem" | "Style" | "PaletteColor" | "WebService"
         | "HTTPService" | "WSReference" | "WebSocketClient" | "IntegrationService" | "Bot"
-        | "ExternalDataSource" => super::common::export::decode(kind, row, context),
+        | "ExternalDataSource" | "Interface" | "Table" => {
+            super::common::export::decode(kind, row, context)
+        }
         "Subsystem" | "Form" | "Template" | "CommonForm" => {
             super::common::forms_export::decode(kind, row, context)
         }
@@ -282,7 +284,7 @@ pub fn object_names(kind: &str, row: &Brace) -> Result<ObjectNames> {
         "CommonModule" | "CommonPicture" | "CommonTemplate" | "CommonCommand" | "CommandGroup"
         | "Role" | "XDTOPackage" | "StyleItem" | "Style" | "PaletteColor" | "WebService"
         | "HTTPService" | "WSReference" | "WebSocketClient" | "IntegrationService" | "Bot"
-        | "ExternalDataSource" => super::common::export::names(kind, row),
+        | "ExternalDataSource" | "Interface" => super::common::export::names(kind, row),
         "Subsystem" | "Form" | "Template" | "CommonForm" => {
             super::common::forms_export::names(kind, row)
         }
@@ -306,6 +308,7 @@ pub fn configuration_objects(row: &Brace) -> Result<Vec<(String, String)>> {
 pub fn owned_object_names(kind: &str, row: &Brace, owner: &str) -> Result<ObjectNames> {
     match kind {
         "Recalculation" => super::registers::export::owned_names(kind, row, owner),
+        "Table" => super::external_data_source::table_names(row, owner),
         // A nested subsystem names itself like a top-level one; the owner
         // goes in front.
         "Subsystem" => {

@@ -512,6 +512,12 @@ pub struct CfExportArgs {
     pub input: PathBuf,
     /// Output directory for hierarchical XML sources.
     pub output_dir: PathBuf,
+    /// Relative source path to render. Repeat to export several files with one reference context.
+    #[arg(long = "only-file", value_name = "PATH", conflicts_with_all = ["index", "update", "fail_on_opaque"])]
+    pub only_files: Vec<PathBuf>,
+    /// Stream exported files as binary frames to stdout instead of writing to disk.
+    #[arg(long = "stream-stdout", conflicts_with_all = ["index", "update", "overwrite"])]
+    pub stream_stdout: bool,
     /// Stable source-storage profile recorded in the JSON report.
     #[arg(long, default_value = "storage:cf-cli")]
     pub profile: String,

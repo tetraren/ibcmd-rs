@@ -1223,24 +1223,11 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     };
     // An external data processor/report (.epf/.erf) is the same container
     // family; the adapter answers `None` for configurations and extensions.
-    let external = crate::external::export::export_if_external(
-        &archive,
-        &target,
-        overwrite,
-        args.source_version,
-    )
-    .map_err(|source| {
-        export_failure(
-            &args,
-            profile.clone(),
-            "export_failed",
-            format!("failed to export external object: {source:#}"),
-        )
-    })?;
-    let export = match external {
-        Some(report) => report,
-        None => crate::extension::export_packed_cf_archive_to_source(
-            archive,
+    let external = if args.stream_stdout {
+        None
+    } else {
+        crate::external::export::export_if_external(
+            &archive,
             &target,
             overwrite,
             args.source_version,
@@ -1250,9 +1237,44 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
                 &args,
                 profile.clone(),
                 "export_failed",
-                format!("failed to export CF storage image: {source:#}"),
+                format!("failed to export external object: {source:#}"),
             )
-        })?,
+        })?
+    };
+    let export = match external {
+        Some(report) => report,
+        None => {
+            let run_export = || {
+                crate::mssql_dump::with_source_file_selection(args.only_files.clone(), || {
+                    crate::extension::export_packed_cf_archive_to_source(
+                        archive,
+                        &target,
+                        overwrite,
+                        args.source_version,
+                    )
+                })
+            };
+            let result = if args.stream_stdout {
+                crate::mssql_dump::model_export::set_quiet_summaries(true);
+                let sink = std::sync::Arc::new(StdoutFrameSink::new(target.clone()));
+                let res = crate::mssql_dump::with_output_file_sink(
+                    std::sync::Arc::clone(&sink) as std::sync::Arc<dyn crate::mssql_dump::FileSink>,
+                    run_export,
+                );
+                let _ = sink.flush();
+                res
+            } else {
+                run_export()
+            };
+            result.map_err(|source| {
+                export_failure(
+                    &args,
+                    profile.clone(),
+                    "export_failed",
+                    format!("failed to export CF storage image: {source:#}"),
+                )
+            })?
+        }
     };
 
     let mut export = export;
@@ -1354,6 +1376,56 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         });
     }
     Ok(CfCommandReport::Export(report))
+}
+
+/// Binary stdout framing sink for `cf export --stream-stdout`:
+/// File frame:   `[1u8][u32 LE path_len][utf8 path with '/'][u64 LE data_len][data bytes]`
+/// Report frame: `[2u8][u32 LE json_len][json bytes]` (emitted by main after export completes).
+struct StdoutFrameSink {
+    base_dir: PathBuf,
+    writer: std::sync::Mutex<std::io::BufWriter<std::io::Stdout>>,
+}
+
+impl StdoutFrameSink {
+    fn new(base_dir: PathBuf) -> Self {
+        Self {
+            base_dir,
+            writer: std::sync::Mutex::new(std::io::BufWriter::with_capacity(
+                1 << 20,
+                std::io::stdout(),
+            )),
+        }
+    }
+
+    fn flush(&self) -> anyhow::Result<()> {
+        let mut w = self
+            .writer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        w.flush()?;
+        Ok(())
+    }
+}
+
+impl crate::mssql_dump::FileSink for StdoutFrameSink {
+    fn accept(&self, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+        let rel = path.strip_prefix(&self.base_dir).unwrap_or(path);
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let rel_bytes = rel_str.as_bytes();
+        let path_len = u32::try_from(rel_bytes.len())
+            .map_err(|_| anyhow::anyhow!("relative path too long: {}", rel_str))?;
+        let data_len = bytes.len() as u64;
+        let mut w = self
+            .writer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        w.write_all(&[1u8])?;
+        w.write_all(&path_len.to_le_bytes())?;
+        w.write_all(rel_bytes)?;
+        w.write_all(&data_len.to_le_bytes())?;
+        w.write_all(bytes)?;
+        Ok(())
+    }
 }
 
 /// A full update's tree replaced by the export made aside; refused, the tree

@@ -109,9 +109,7 @@ fn read_row(row: &Brace) -> Result<RootRow<'_>> {
                     bail!("the directory section body does not open with 1");
                 }
                 let identity = list(item(inner, 1)?)?;
-                if atom(item(identity, 1)?)? != NIL_UUID {
-                    bail!("the directory section keeps a second uuid");
-                }
+                let _ = atom(item(identity, 1)?)?;
                 (identity_of(item(identity, 0)?)?, &inner[2..])
             }
             Wrapper::Zero => {
@@ -399,7 +397,6 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
         (11, nil),
         (17, "1"),
         (18, "{0,0}"),
-        (19, "1"),
         (20, "{0,0}"),
         (27, "{0,0}"),
         (34, nil),
@@ -420,6 +417,12 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
         (58, "1"),
     ] {
         expect(t, index, expected)?;
+    }
+    if !matches!(atom(item(t, 19)?)?, "0" | "1") {
+        bail!(
+            "Configuration field 19 holds {}; expected 0 or 1",
+            atom(item(t, 19)?)?
+        );
     }
     match shape {
         ConfigurationShape::V67 => {}
@@ -588,7 +591,15 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     }
     let permissions = permissions_of(&used);
     let expected_40 = serialize(&permission_table(&permissions)).replace("\r\n", "");
-    expect(t, 40, &expected_40)?;
+    let found_40 = serialize(item(t, 40)?).replace("\r\n", "");
+    let v67_compat_40 = shape == ConfigurationShape::V67
+        && expected_40.starts_with("{28,")
+        && found_40 == expected_40.replacen("{28,", "{27,", 1).replacen(",{{\"U\"},{\"B\",0}}", "", 1);
+    if found_40 != expected_40 && !v67_compat_40 {
+        bail!(
+            "Configuration field 40 holds {found_40}; every known configuration holds {expected_40}"
+        );
+    }
     let expected_51 = serialize(&permission_flags(&permissions)).replace("\r\n", "");
     expect(t, 51, &expected_51)?;
     let mut functionalities = el("UsedMobileApplicationFunctionalities");

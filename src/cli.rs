@@ -682,6 +682,23 @@ pub struct CfBootstrapArgs {
     /// compiler.
     #[arg(long)]
     pub base_free: bool,
+    /// Build a partial Format15 CF/CFE containing only the metadata objects
+    /// touched by `--files` / `--list-file`, while resolving all cross-object
+    /// UUID references against the complete `source_dir`.
+    #[arg(long)]
+    pub partial: bool,
+    /// Relative paths inside `source_dir` to include in `--partial` mode
+    /// (comma-separated or repeatable, matching 1C's `-files`).
+    #[arg(long = "files", value_name = "PATH", value_delimiter = ',')]
+    pub files: Vec<String>,
+    /// File containing relative paths (one per line, UTF-8 with or without
+    /// BOM) to include in `--partial` mode (matching 1C's `-listFile`).
+    #[arg(long, value_name = "FILE")]
+    pub list_file: Option<PathBuf>,
+    /// Optional destination path for a native 1C `MergeSettings.xml` paired
+    /// with a `--partial` build (`AllowMainConfigurationObjectDeletion=false`).
+    #[arg(long, value_name = "FILE")]
+    pub merge_settings: Option<PathBuf>,
 }
 
 /// Raw arguments of one of the platform ibcmd's modes (`infobase`, `server`,

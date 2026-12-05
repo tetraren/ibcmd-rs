@@ -215,6 +215,10 @@ pub struct CfBootstrapReport {
     pub non_source_files: usize,
     pub storage_entries: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_settings: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub publication: Option<CfBootstrapPublicationReport>,
     pub errors: Vec<CfDiagnostic>,
 }
@@ -667,6 +671,43 @@ fn extract_failure(
 }
 
 fn bootstrap(mut args: CfBootstrapArgs) -> Result<CfCommandReport, CfCommandError> {
+    if !args.partial {
+        if !args.files.is_empty() || args.list_file.is_some() {
+            return Err(bootstrap_failure(
+                &args,
+                "partial_args_invalid",
+                "`--files` and `--list-file` require `--partial`".to_owned(),
+            ));
+        }
+        if args.merge_settings.is_some() {
+            return Err(bootstrap_failure(
+                &args,
+                "partial_args_invalid",
+                "`--merge-settings` requires `--partial`".to_owned(),
+            ));
+        }
+    }
+    let partial_files = if args.partial {
+        let mut combined = args.files.clone();
+        if let Some(list_path) = args.list_file.as_deref() {
+            let from_list =
+                crate::mssql::partial_cf::load_list_file(list_path).map_err(|source| {
+                    bootstrap_failure(&args, "partial_list_file_failed", format!("{source:#}"))
+                })?;
+            combined.extend(from_list);
+        }
+        if combined.iter().all(|item| item.trim().is_empty()) {
+            return Err(bootstrap_failure(
+                &args,
+                "partial_files_missing",
+                "`--partial` requires at least one file via `--files` or `--list-file`".to_owned(),
+            ));
+        }
+        Some(combined)
+    } else {
+        None
+    };
+
     // An omitted target may follow the source platform. An explicitly named
     // target, including the ordinary default's id, must never be substituted.
     let target_unspecified = args.target_profile.is_empty();
@@ -719,7 +760,7 @@ fn bootstrap(mut args: CfBootstrapArgs) -> Result<CfCommandReport, CfCommandErro
             .then(|| crate::platform::for_xml_version(args.source_version).ok())
             .flatten()
     });
-    if (args.base_free || extension)
+    if (args.base_free || args.partial || extension)
         && target_unspecified
         && let Some(platform) = source_platform
         && let Some(profile) = platform_target_profile(&profiles, platform)
@@ -775,7 +816,21 @@ fn bootstrap(mut args: CfBootstrapArgs) -> Result<CfCommandReport, CfCommandErro
                     format!("target profile `{profile_id}` names no storage profile"),
                 )
             })?;
-        return bootstrap_extension(args, storage_profile);
+        return bootstrap_extension(args, storage_profile, partial_files.as_deref());
+    }
+    if let Some(partial_files) = partial_files.as_deref() {
+        let Some(storage_profile) = target
+            .storage_profile
+            .as_ref()
+            .map(|coordinate| coordinate.value.clone())
+        else {
+            return Err(bootstrap_failure(
+                &args,
+                "invalid_target_profile",
+                format!("target profile `{profile_id}` names no storage profile"),
+            ));
+        };
+        return bootstrap_partial_cf(args, storage_profile, partial_files);
     }
     if args.base_free {
         let Some(storage_profile) = target
@@ -856,6 +911,8 @@ fn bootstrap(mut args: CfBootstrapArgs) -> Result<CfCommandReport, CfCommandErro
         asset_files,
         non_source_files,
         storage_entries,
+        partial: None,
+        merge_settings: None,
         publication: Some(CfBootstrapPublicationReport {
             bytes_written: publication.write.bytes_written,
             entries_written: publication.write.entries_written,
@@ -903,11 +960,27 @@ fn platform_target_profile(
 fn bootstrap_extension(
     args: CfBootstrapArgs,
     storage_profile: StorageProfileId,
+    partial_files: Option<&[String]>,
 ) -> Result<CfCommandReport, CfCommandError> {
-    let compilation = crate::extension::build::patch(&args.source_dir, args.source_version)
-        .map_err(|source| {
-            bootstrap_failure(&args, "extension_compile_failed", format!("{source:#}"))
-        })?;
+    let (compilation, partial_selection) = match partial_files {
+        Some(files) => {
+            let (compilation, selection) =
+                crate::extension::build::patch_partial(&args.source_dir, args.source_version, files)
+                    .map_err(|source| {
+                        bootstrap_failure(&args, "extension_compile_failed", format!("{source:#}"))
+                    })?;
+            (compilation, Some(selection))
+        }
+        None => {
+            let compilation =
+                crate::extension::build::patch(&args.source_dir, args.source_version).map_err(
+                    |source| {
+                        bootstrap_failure(&args, "extension_compile_failed", format!("{source:#}"))
+                    },
+                )?;
+            (compilation, None)
+        }
+    };
     let storage_entries = compilation.patch.len();
     let limits = limits_for_len(compilation.retained)
         .map_err(|message| bootstrap_failure(&args, "source_tree_invalid", message))?;
@@ -922,6 +995,16 @@ fn bootstrap_extension(
         .map_err(|source| {
             bootstrap_failure(&args, "extension_publish_failed", format!("{source:#}"))
         })?;
+    let merge_settings_written = if let (Some(ms_path), Some(selection)) =
+        (args.merge_settings.as_deref(), partial_selection.as_ref())
+    {
+        crate::mssql::partial_cf::write_merge_settings(ms_path, selection).map_err(|source| {
+            bootstrap_failure(&args, "merge_settings_write_failed", format!("{source:#}"))
+        })?;
+        Some(display_path(ms_path))
+    } else {
+        None
+    };
     Ok(CfCommandReport::Bootstrap(CfBootstrapReport {
         schema_version: REPORT_SCHEMA_VERSION,
         command: "bootstrap",
@@ -939,6 +1022,77 @@ fn bootstrap_extension(
         asset_files: compilation.asset_files,
         non_source_files: compilation.non_source_files,
         storage_entries,
+        partial: partial_files.map(|_| true),
+        merge_settings: merge_settings_written,
+        publication: Some(CfBootstrapPublicationReport {
+            bytes_written: publication.write.bytes_written,
+            entries_written: publication.write.entries_written,
+            entries_validated: publication.validation.entries_validated,
+        }),
+        errors: Vec::new(),
+    }))
+}
+
+/// `cf bootstrap --partial`: compile only the selected objects against the
+/// full tree's `ConfigIndex`, emitting a minimal Format15 CF container and
+/// optional `MergeSettings.xml`.
+fn bootstrap_partial_cf(
+    args: CfBootstrapArgs,
+    storage_profile: StorageProfileId,
+    partial_files: &[String],
+) -> Result<CfCommandReport, CfCommandError> {
+    let (patch, retained, selection) = crate::mssql::partial_cf::partial_base_free_patch(
+        &args.source_dir,
+        args.source_version,
+        partial_files,
+    )
+    .map_err(|source| {
+        bootstrap_failure(&args, "partial_compile_failed", format!("{source:#}"))
+    })?;
+    let storage_entries = patch.len();
+    let limits = limits_for_len(retained)
+        .map_err(|message| bootstrap_failure(&args, "source_tree_invalid", message))?;
+    let revision = Revision::Format15;
+    let mut cf_profile = BootstrapCfProfile::new(revision, args.storage_version, storage_profile)
+        .with_reserved(args.reserved);
+    if let Some(page_size) = args.page_size {
+        cf_profile = cf_profile.with_page_size(page_size);
+    }
+    let publication =
+        publish_bootstrap_patch_new(patch, cf_profile, &args.output, limits).map_err(|source| {
+            bootstrap_failure(
+                &args,
+                "bootstrap_publish_failed",
+                format!("failed to publish partial CF: {source}"),
+            )
+        })?;
+    let merge_settings_written = if let Some(ms_path) = args.merge_settings.as_deref() {
+        crate::mssql::partial_cf::write_merge_settings(ms_path, &selection).map_err(|source| {
+            bootstrap_failure(&args, "merge_settings_write_failed", format!("{source:#}"))
+        })?;
+        Some(display_path(ms_path))
+    } else {
+        None
+    };
+    Ok(CfCommandReport::Bootstrap(CfBootstrapReport {
+        schema_version: REPORT_SCHEMA_VERSION,
+        command: "bootstrap",
+        ok: true,
+        source_dir: display_path(&args.source_dir),
+        output: display_path(&args.output),
+        source_version: args.source_version.as_str(),
+        target_profile: args.target_profile,
+        revision: revision_name(revision),
+        storage_version: args.storage_version,
+        page_size: args.page_size,
+        reserved: args.reserved,
+        source_files: selection.selected_files.len(),
+        metadata_files: selection.selected_descriptors.len() + 1,
+        asset_files: 0,
+        non_source_files: 0,
+        storage_entries,
+        partial: Some(true),
+        merge_settings: merge_settings_written,
         publication: Some(CfBootstrapPublicationReport {
             bytes_written: publication.write.bytes_written,
             entries_written: publication.write.entries_written,
@@ -996,6 +1150,8 @@ fn bootstrap_base_free(
         asset_files: 0,
         non_source_files: 0,
         storage_entries,
+        partial: None,
+        merge_settings: None,
         publication: Some(CfBootstrapPublicationReport {
             bytes_written: publication.write.bytes_written,
             entries_written: publication.write.entries_written,
@@ -1072,6 +1228,8 @@ fn bootstrap_failure_many(args: &CfBootstrapArgs, errors: Vec<CfDiagnostic>) -> 
             asset_files: 0,
             non_source_files: 0,
             storage_entries: 0,
+            partial: args.partial.then_some(true),
+            merge_settings: None,
             publication: None,
             errors,
         })),
@@ -2653,6 +2811,10 @@ mod tests {
             page_size: None,
             reserved: 0,
             base_free: false,
+            partial: false,
+            files: Vec::new(),
+            list_file: None,
+            merge_settings: None,
         };
         let report = bootstrap_report(
             run(CfArgs {

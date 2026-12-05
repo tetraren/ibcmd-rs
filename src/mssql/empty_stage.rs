@@ -392,6 +392,17 @@ pub(crate) fn prepare_empty_object(
     path: &Path,
     keep_plain: bool,
 ) -> EmptyStageObject {
+    prepare_empty_object_impl(context, path, None, false, false, keep_plain)
+}
+
+fn prepare_empty_object_impl(
+    context: &EmptyStageContext,
+    path: &Path,
+    xml_override: Option<&[u8]>,
+    skip_bodies: bool,
+    skip_kind_body: bool,
+    keep_plain: bool,
+) -> EmptyStageObject {
     let relative = relative_of(&context.root, path);
     // The writers' existence probes answer from the tree's list.
     let _listing = source_listing::install(context.listing.clone());
@@ -415,12 +426,19 @@ pub(crate) fn prepare_empty_object(
     };
     let read_started = stage_timing::start();
     // Read once, up front (`read_descriptor_xmls`); from disk only when not.
-    let xml = match context.descriptors.source.read_source(path) {
-        Ok(xml) => xml,
-        Err(error) => {
-            fail(&mut object, "read", error.to_string());
-            return object;
-        }
+    let xml_owned;
+    let xml: &[u8] = match xml_override {
+        Some(bytes) => bytes,
+        None => match context.descriptors.source.read_source(path) {
+            Ok(loaded) => {
+                xml_owned = loaded;
+                &xml_owned
+            }
+            Err(error) => {
+                fail(&mut object, "read", error.to_string());
+                return object;
+            }
+        },
     };
     let properties = match parse_simple_metadata_xml_properties(&xml) {
         Ok(properties) => properties,
@@ -479,6 +497,10 @@ pub(crate) fn prepare_empty_object(
     }
 
     // The bodies.
+    if skip_bodies {
+        object.properties = Some(properties);
+        return object;
+    }
     let source = Some(&context.descriptors.source);
     if properties.kind == "CommonModule" {
         if let Some(text_path) = source_module_body_path(infer_common_module_text_path(path)) {
@@ -509,6 +531,9 @@ pub(crate) fn prepare_empty_object(
         track_d_body_rows(context, path, &xml, &properties, &relative, &mut object);
         stage_timing::record(started, "model bodies", &kind, &relative);
         for family in MetadataBodyFamily::ALL {
+            if skip_kind_body && family == MetadataBodyFamily::KindBody {
+                continue;
+            }
             if family == MetadataBodyFamily::KindBody
                 && crate::metadata_model::bodies_rows::owns_kind_body(&properties.kind, &xml)
             {
@@ -714,6 +739,173 @@ pub(crate) fn prepare_empty_stage(root: &Path, version: Option<&str>) -> Result<
         service,
         tree_files: walked.files,
     })
+}
+
+/// Compiles only the metadata objects touched by `raw_files` (plus a slimmed
+/// `Configuration` root and implicit `DefaultLanguage`) against the full tree's
+/// `ConfigIndex`, so cross-object UUID references resolve cleanly without
+/// compiling unrelated objects.
+pub(crate) fn prepare_empty_stage_partial(
+    root: &Path,
+    version: Option<&str>,
+    raw_files: &[String],
+) -> Result<(EmptyStage, super::partial_cf::PartialSelection)> {
+    stage_timing::reset_from_env();
+    let walked = source_listing::walk(root);
+    let paths = descriptor_xmls_of(root, &walked.files);
+    // Validate and resolve the partial file list before reading all descriptors.
+    let mut selection = super::partial_cf::resolve_partial_selection(root, &paths, raw_files)?;
+
+    let files = read_descriptor_xmls(&paths)?;
+    let context = EmptyStageContext::new(root, version, &files, walked.listing)?;
+    drop(files);
+
+    // Determine `(Kind, Name)` pairs for the slimmed `<ChildObjects>`, and
+    // map top-level relative paths to `(Kind, Name)` for form full-name lookup.
+    let mut allowed_children = BTreeSet::<(String, String)>::new();
+    let mut top_kind_name_by_lower = BTreeMap::<String, (String, String)>::new();
+    for rel in &selection.compiled_top_level {
+        let abs = root.join(rel);
+        let xml = context.descriptors.source.read_source(&abs)?;
+        let doc = crate::metadata_model::xml::MetadataXml::parse(&xml)?;
+        let obj = doc.object()?;
+        let name = obj
+            .path(&["Properties", "Name"])
+            .map(|el| el.text.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| anyhow!("{rel} declares no <Properties><Name>"))?;
+        allowed_children.insert((obj.name.clone(), name.clone()));
+        top_kind_name_by_lower.insert(rel.to_lowercase(), (obj.name.clone(), name));
+    }
+
+    // Resolve full 1C metadata names for forms whose module alone was edited.
+    for form_rel in &selection.form_module_only_descriptors {
+        let abs = root.join(form_rel);
+        let xml = context.descriptors.source.read_source(&abs)?;
+        let doc = crate::metadata_model::xml::MetadataXml::parse(&xml)?;
+        let obj = doc.object()?;
+        let form_name = obj
+            .path(&["Properties", "Name"])
+            .map(|el| el.text.trim().to_owned())
+            .unwrap_or_default();
+        if form_name.is_empty() {
+            continue;
+        }
+        let lower = form_rel.to_lowercase();
+        if lower.starts_with("commonforms/") {
+            selection
+                .form_module_only_full_names
+                .push(format!("CommonForm.{form_name}"));
+        } else {
+            let mut segs = lower.split('/');
+            if let (Some(col), Some(parent_seg)) = (segs.next(), segs.next()) {
+                let top_key = format!("{col}/{parent_seg}.xml");
+                if let Some((parent_kind, parent_name)) = top_kind_name_by_lower.get(&top_key) {
+                    selection
+                        .form_module_only_full_names
+                        .push(format!("{parent_kind}.{parent_name}.Form.{form_name}"));
+                }
+            }
+        }
+    }
+
+    let config_path = root.join("Configuration.xml");
+    let orig_cfg_xml = context.descriptors.source.read_source(&config_path)?;
+    let slim_cfg_xml =
+        super::partial_cf::build_slim_configuration_xml(&orig_cfg_xml, &allowed_children)?;
+
+    // Always compile lightweight root bodies (ManagedApplicationModule,
+    // SessionModule, ExternalConnectionModule, Help, CommandInterface,
+    // HomePageWorkArea, ClientApplicationInterface, etc.) so 1C never offers
+    // to wipe root modules even if the user forgets MergeSettings.xml; skip
+    // only heavy Ext/ParentConfigurations unless explicitly requested.
+    let _skip_parents =
+        super::SkipParentConfigurationsGuard::enter(!selection.include_parent_configurations);
+    let config_obj = prepare_empty_object_impl(
+        &context,
+        &config_path,
+        Some(&slim_cfg_xml),
+        false,
+        false,
+        false,
+    );
+
+    let selected_descriptors_lower: BTreeSet<String> = selection
+        .selected_descriptors
+        .iter()
+        .filter_map(|p| p.strip_prefix(root).ok())
+        .map(|rel| rel.to_string_lossy().replace('\\', "/").to_lowercase())
+        .collect();
+
+    let mut objects = Vec::with_capacity(1 + selection.selected_descriptors.len());
+    objects.push(config_obj);
+    objects.extend(map_heaviest_first(
+        root,
+        &selection.selected_descriptors,
+        |path| {
+            let rel = relative_of(root, path);
+            let slim_xml = context
+                .descriptors
+                .source
+                .read_source(path)
+                .ok()
+                .and_then(|xml| {
+                    super::partial_cf::slim_object_child_descriptors(
+                        &xml,
+                        &rel,
+                        &selected_descriptors_lower,
+                    )
+                    .ok()
+                    .flatten()
+                });
+            prepare_empty_object_impl(&context, path, slim_xml.as_deref(), false, false, false)
+        },
+    )?);
+
+    let compiled_uuids: BTreeSet<String> = objects
+        .iter()
+        .filter(|obj| !obj.uuid.is_empty())
+        .map(|obj| obj.uuid.to_ascii_lowercase())
+        .collect();
+    let existing_row_names: HashSet<&str> = objects
+        .iter()
+        .flat_map(|object| object.rows.iter().map(|row| row.file_name.as_str()))
+        .collect();
+    let mut stubs = stub_rows(&context, &existing_row_names)?;
+    stubs.rows.retain(|row| {
+        let base = row
+            .file_name
+            .split('.')
+            .next()
+            .unwrap_or(&row.file_name)
+            .to_ascii_lowercase();
+        compiled_uuids.contains(&base)
+    });
+    stubs.failures.retain(|failure| {
+        failure
+            .file_name
+            .as_deref()
+            .and_then(|name| name.split('.').next())
+            .is_some_and(|base| compiled_uuids.contains(&base.to_ascii_lowercase()))
+    });
+
+    let names = objects
+        .iter()
+        .flat_map(|object| object.rows.iter().map(|row| row.file_name.clone()))
+        .chain(stubs.rows.iter().map(|row| row.file_name.clone()))
+        .collect::<Vec<_>>();
+    let service = service_rows(&context, &names)?;
+
+    Ok((
+        EmptyStage {
+            context,
+            objects,
+            stubs,
+            service,
+            tree_files: walked.files,
+        },
+        selection,
+    ))
 }
 
 // ---------------------------------------------------------------------------

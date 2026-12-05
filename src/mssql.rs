@@ -99,6 +99,7 @@ pub(crate) mod empty_stage;
 pub mod files_stage;
 pub(crate) mod offline_compile;
 mod override_stage;
+pub mod partial_cf;
 mod patch_refusal;
 mod stage_guard;
 mod stage_timing;
@@ -6134,15 +6135,17 @@ fn prepare_configuration_asset_body_rows(
         infer_configuration_ext_body_path(xml_path, logo.file_name()),
         logo.suffix().trim_start_matches('.'),
     )?);
-    rows.extend(prepare_configuration_raw_deflated_body_row(
-        sql,
-        database,
-        properties,
-        infer_configuration_ext_body_path(xml_path, "ParentConfigurations.bin"),
-        "4",
-        "ParentConfigurations",
-        axes,
-    )?);
+    if !skip_parent_configurations() {
+        rows.extend(prepare_configuration_raw_deflated_body_row(
+            sql,
+            database,
+            properties,
+            infer_configuration_ext_body_path(xml_path, "ParentConfigurations.bin"),
+            "4",
+            "ParentConfigurations",
+            axes,
+        )?);
+    }
     rows.extend(prepare_configuration_interface_asset_body_row(
         properties,
         infer_configuration_ext_body_path(xml_path, "HomePageWorkArea.xml"),
@@ -6204,12 +6207,14 @@ fn prepare_configuration_asset_body_rows(
         source,
         axes,
     )?);
-    rows.extend(prepare_parent_configuration_rows(
-        sql,
-        database,
-        &configuration_uuid,
-        xml_path,
-    )?);
+    if !skip_parent_configurations() {
+        rows.extend(prepare_parent_configuration_rows(
+            sql,
+            database,
+            &configuration_uuid,
+            xml_path,
+        )?);
+    }
     Ok(rows)
 }
 
@@ -6230,6 +6235,28 @@ fn prepare_configuration_asset_body_rows(
 /// itself while it holds this very file
 /// ([`stored_parent_configuration_row`]): a check of the stage against the
 /// target compares the bytes, and reads a re-deflated row as a change.
+static SKIP_PARENT_CONFIGURATIONS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) struct SkipParentConfigurationsGuard(bool);
+
+impl SkipParentConfigurationsGuard {
+    pub(crate) fn enter(skip: bool) -> Self {
+        let prev = SKIP_PARENT_CONFIGURATIONS.swap(skip, std::sync::atomic::Ordering::SeqCst);
+        Self(prev)
+    }
+}
+
+impl Drop for SkipParentConfigurationsGuard {
+    fn drop(&mut self) {
+        SKIP_PARENT_CONFIGURATIONS.store(self.0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn skip_parent_configurations() -> bool {
+    SKIP_PARENT_CONFIGURATIONS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 fn prepare_parent_configuration_rows(
     sql: &SqlExec,
     database: &str,

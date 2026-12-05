@@ -26,6 +26,29 @@ pub(crate) struct Compilation {
 }
 pub(crate) fn patch(root: &Path, version: InfobaseConfigSourceVersion) -> Result<Compilation> {
     let stage = crate::mssql::empty_stage::prepare_empty_stage(root, Some(version.as_str()))?;
+    finish_extension_patch(root, version, stage, true)
+}
+
+pub(crate) fn patch_partial(
+    root: &Path,
+    version: InfobaseConfigSourceVersion,
+    raw_files: &[String],
+) -> Result<(Compilation, crate::mssql::partial_cf::PartialSelection)> {
+    let (stage, selection) = crate::mssql::empty_stage::prepare_empty_stage_partial(
+        root,
+        Some(version.as_str()),
+        raw_files,
+    )?;
+    let compilation = finish_extension_patch(root, version, stage, false)?;
+    Ok((compilation, selection))
+}
+
+fn finish_extension_patch(
+    root: &Path,
+    version: InfobaseConfigSourceVersion,
+    stage: crate::mssql::empty_stage::EmptyStage,
+    verify_full_tree: bool,
+) -> Result<Compilation> {
     if !stage.context.extension {
         bail!("CFE compilation requires an extension source package");
     }
@@ -65,7 +88,9 @@ pub(crate) fn patch(root: &Path, version: InfobaseConfigSourceVersion) -> Result
         "configinfo".into(),
         crate::module_blob::deflate_raw(&manifest)?,
     );
-    verify_source(root, &entries, version)?;
+    if verify_full_tree {
+        verify_source(root, &entries, version)?;
+    }
     let retained: usize = entries.values().map(Vec::len).sum();
     let patch = entries
         .into_iter()
@@ -91,7 +116,10 @@ pub(crate) fn patch(root: &Path, version: InfobaseConfigSourceVersion) -> Result
         .count();
     let source_files = stage.tree_files.len() - non_source_files;
     Ok(Compilation {
-        patch: StoragePatch::with_retained_byte_limit(patch, retained.saturating_mul(2))?,
+        patch: StoragePatch::with_retained_byte_limit(
+            patch,
+            retained.saturating_mul(2).max(1024 * 1024),
+        )?,
         retained,
         source_files,
         metadata_files,

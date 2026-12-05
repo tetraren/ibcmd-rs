@@ -20,6 +20,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run schema tests
         run: cargo test -p ibcmd-schema
+      - name: Run partial CF bootstrap tests
+        run: |
+          cargo test --lib mssql::partial_cf
+          cargo test --test cf_bootstrap_partial
 
   build-windows:
     needs: test

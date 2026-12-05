@@ -2239,6 +2239,14 @@ impl<'a> DataCompositionXmlWriter<'a> {
                         let uuid = value.trim().strip_prefix("0:")?;
                         let name = standard_picture_name(uuid)?.strip_prefix("StdPicture.")?;
                         Some(format!("v8ui:{name}"))
+                    })
+                    // A dangling `0:<uuid>` picture reference whose CommonPicture was
+                    // removed from the configuration is not a QName (`0` is an index,
+                    // not a prefix): preserve it physically just like dangling
+                    // `0:<uuid>` color references in `write_text`.
+                    .or_else(|| {
+                        serialized_data_composition_color_ref_uuid(&value)
+                            .map(|uuid| format!("0:{uuid}"))
                     })?
             } else if attr_name == "ref"
                 && matches!(
@@ -6141,6 +6149,43 @@ mod tests {
         );
         assert_eq!(
             respell_form_server_state_namespaces(root, "\n\t<Field/>\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn dangling_picture_uuid_ref_is_preserved_in_settings_transliteration() {
+        let doc = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n",
+            "<Settings xmlns=\"http://v8.1c.ru/8.1/data-composition-system/settings\" ",
+            "xmlns:dcscor=\"http://v8.1c.ru/8.1/data-composition-system/core\" ",
+            "xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" ",
+            "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\r\n",
+            "\t<conditionalAppearance>\r\n",
+            "\t\t<item>\r\n",
+            "\t\t\t<appearance>\r\n",
+            "\t\t\t\t<dcscor:item xsi:type=\"SettingsParameterValue\">\r\n",
+            "\t\t\t\t\t<dcscor:parameter>Картинка</dcscor:parameter>\r\n",
+            "\t\t\t\t\t<dcscor:value xsi:type=\"v8ui:Picture\" ref=\"0:e91118e9-d054-41a1-bfe9-343179718f33\"/>\r\n",
+            "\t\t\t\t</dcscor:item>\r\n",
+            "\t\t\t</appearance>\r\n",
+            "\t\t</item>\r\n",
+            "\t</conditionalAppearance>\r\n",
+            "</Settings>"
+        );
+        let rendered = transliterate_data_composition_settings_document(doc, &BTreeMap::new())
+            .expect("dangling 0:<uuid> picture ref should transliterate");
+        assert!(
+            rendered.contains(r#"ref="0:e91118e9-d054-41a1-bfe9-343179718f33""#),
+            "unexpected rendered settings: {rendered}"
+        );
+
+        let bad_prefix = doc.replace(
+            "0:e91118e9-d054-41a1-bfe9-343179718f33",
+            "unknown:SomePicture",
+        );
+        assert_eq!(
+            transliterate_data_composition_settings_document(&bad_prefix, &BTreeMap::new()),
             None
         );
     }

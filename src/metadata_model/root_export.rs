@@ -460,7 +460,7 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     let compat_43 = packed(t, 43)?;
     let staged = compat_43 > compat_26
         && shape == ConfigurationShape::V68
-        && own_shape == ConfigurationShape::V68;
+        && own_shape >= ConfigurationShape::V68;
     if compat_26 != compat_43 && !staged {
         bail!(
             "Configuration fields 26 and 43 hold {compat_26} and {compat_43}; no corpus shows which one the platform prints"
@@ -1069,6 +1069,20 @@ mod tests {
             "<ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode>"
         ));
         assert_eq!(exported.replace("Version8_3_24", "Version8_3_27"), xml);
+        // The same staged 8.3.27 V68 row exported under 8.5.1 (XML 2.21):
+        // CompatibilityMode stays field 26 (Version8_3_24), while
+        // ConfigurationExtensionCompatibilityMode uses the reading edition (Version8_5_1).
+        let context_2_21 = ExportContext {
+            names: NameIndex::from_config_index(&descriptor_context.index),
+            version: "2.21".to_string(),
+            compat: compatibility(&descriptor_context),
+        };
+        let exported_2_21 =
+            export_descriptor("Configuration", staged.as_bytes(), &context_2_21).unwrap();
+        assert!(exported_2_21.contains("<CompatibilityMode>Version8_3_24</CompatibilityMode>"));
+        assert!(exported_2_21.contains(
+            "<ConfigurationExtensionCompatibilityMode>Version8_5_1</ConfigurationExtensionCompatibilityMode>"
+        ));
         let tree = parse_row(&row).unwrap();
         let names = object_names("Configuration", &tree).unwrap();
         assert_eq!(names.uuid, "11111111-1111-1111-1111-111111111111");

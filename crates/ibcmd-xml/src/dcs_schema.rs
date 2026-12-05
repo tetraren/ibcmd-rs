@@ -3526,6 +3526,7 @@ const TABLE_CELL_APPEARANCE_EXPANDED_NAME: &str =
 const DATA_UI_STYLE_NAMESPACE_URI: &str = "http://v8.1c.ru/8.1/data/ui/style";
 const XSI_TYPE_EXPANDED_NAME: &str = "{http://www.w3.org/2001/XMLSchema-instance}type";
 const DATA_UI_COLOR_EXPANDED_NAME: &str = "{http://v8.1c.ru/8.1/data/ui}Color";
+const DATA_UI_PICTURE_EXPANDED_NAME: &str = "{http://v8.1c.ru/8.1/data/ui}Picture";
 const DATA_CORE_TYPE_EXPANDED_NAME: &str = "{http://v8.1c.ru/8.1/data/core}Type";
 const DESIGN_TIME_VALUE_EXPANDED_NAME: &str =
     "{http://v8.1c.ru/8.1/data-composition-system/core}DesignTimeValue";
@@ -4625,6 +4626,16 @@ fn rewrite_tokens(
                         }
                     }
                 }
+                let is_data_ui_picture = start
+                    .attributes
+                    .iter()
+                    .filter(|(key, _)| *key != "xmlns" && !key.starts_with("xmlns:"))
+                    .any(|(key, value)| {
+                        expanded_attribute_name(&scopes, key).as_deref()
+                            == Some(XSI_TYPE_EXPANDED_NAME)
+                            && expanded_qname(&scopes, value).as_deref()
+                                == Some(DATA_UI_PICTURE_EXPANDED_NAME)
+                    });
                 let mut rendered = String::new();
                 let mut rendered_attribute_count = 0usize;
                 for (key, value) in &start.attributes {
@@ -4654,29 +4665,35 @@ fn rewrite_tokens(
                         }
                         format!("{source}:{attribute_local}")
                     };
-                    // The one attribute whose value is a stored reference
-                    // rather than a QName or a literal: a `{data/ui}Font`'s
-                    // `ref`, which names a configuration `StyleItem` by uuid
-                    // in storage and by name in the source direction.
-                    let emitted_value =
+                    // The attribute whose value is a stored `0:<uuid>` reference
+                    // rather than a QName or a literal: a `{data/ui}Font`'s `ref`
+                    // names a configuration `StyleItem` by uuid in storage and by
+                    // name in the source direction, whereas a `{data/ui}Picture`'s
+                    // `ref` names a picture (when dangling/unresolved, preserve it
+                    // physically rather than rejecting it as a missing StyleItem).
+                    let emitted_value: String =
                         if emitted_key == "ref" && style_item_reference_uuid(value).is_some() {
-                            let rendered = rewrite_style_item_reference(
-                                &declared_source,
-                                &source_scopes,
-                                depth,
-                                local_declarations + 1,
-                                style_item_names,
-                                value,
-                            )?;
-                            if let Some(declaration) = rendered.declaration {
-                                declarations.push_str(&declaration);
-                                local_declarations += 1;
-                                declared_source.push((
-                                    DATA_UI_STYLE_NAMESPACE_URI.to_owned(),
-                                    format!("d{depth}p{local_declarations}"),
-                                ));
+                            if is_data_ui_picture {
+                                value.to_string()
+                            } else {
+                                let rendered = rewrite_style_item_reference(
+                                    &declared_source,
+                                    &source_scopes,
+                                    depth,
+                                    local_declarations + 1,
+                                    style_item_names,
+                                    value,
+                                )?;
+                                if let Some(declaration) = rendered.declaration {
+                                    declarations.push_str(&declaration);
+                                    local_declarations += 1;
+                                    declared_source.push((
+                                        DATA_UI_STYLE_NAMESPACE_URI.to_owned(),
+                                        format!("d{depth}p{local_declarations}"),
+                                    ));
+                                }
+                                rendered.value
                             }
-                            rendered.value
                         } else {
                             rewrite_qname_value(policy, &scopes, &renamed, &emitted_key, value)?
                         };
@@ -6868,5 +6885,46 @@ mod tests {
                     | Err(DcsInnerSchemaError::Malformed(_))
             ));
         }
+    }
+
+    #[test]
+    fn terminal_area_template_preserves_dangling_picture_uuid_ref() {
+        let terminal = concat!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n",
+            "<SchemaFile xmlns=\"\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\r\n",
+            "\t<dataCompositionSchema xmlns=\"http://v8.1c.ru/8.1/data-composition-system/schema\">\r\n",
+            "\t\t<template>\r\n",
+            "\t\t\t<name>Legend</name>\r\n",
+            "\t\t\t<template xmlns:dcsat=\"http://v8.1c.ru/8.1/data-composition-system/area-template\" xsi:type=\"dcsat:AreaTemplate\">\r\n",
+            "\t\t\t\t<dcsat:item xsi:type=\"dcsat:TableRow\">\r\n",
+            "\t\t\t\t\t<dcsat:tableCell>\r\n",
+            "\t\t\t\t\t\t<dcsat:appIndex>0</dcsat:appIndex>\r\n",
+            "\t\t\t\t\t</dcsat:tableCell>\r\n",
+            "\t\t\t\t</dcsat:item>\r\n",
+            "\t\t\t</template>\r\n",
+            "\t\t</template>\r\n",
+            "\t</dataCompositionSchema>\r\n",
+            "\t<appearance xmlns=\"http://v8.1c.ru/8.1/data-composition-system/area-template\" xsi:type=\"TableCellAppearance\">\r\n",
+            "\t\t<item xmlns=\"http://v8.1c.ru/8.1/data-composition-system/core\">\r\n",
+            "\t\t\t<parameter>Картинка</parameter>\r\n",
+            "\t\t\t<value xmlns:d4p1=\"http://v8.1c.ru/8.1/data/ui\" xsi:type=\"d4p1:Picture\" ref=\"0:e91118e9-d054-41a1-bfe9-343179718f33\"/>\r\n",
+            "\t\t</item>\r\n",
+            "\t</appearance>\r\n",
+            "</SchemaFile>"
+        );
+        let rewritten = rewrite_dcs_terminal_area_template_storage_fragment(
+            terminal.as_bytes(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+        )
+        .expect("dangling picture ref should not be rejected as a missing StyleItem")
+        .expect("terminal fragment should be emitted");
+        let text = std::str::from_utf8(&rewritten).unwrap();
+        assert!(
+            text.contains(r#"xsi:type="v8ui:Picture" ref="0:e91118e9-d054-41a1-bfe9-343179718f33""#),
+            "unexpected terminal fragment: {text}"
+        );
     }
 }

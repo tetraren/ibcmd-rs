@@ -4924,7 +4924,7 @@ mod predefined_code_tests {
             children: Vec::new(),
         };
         let chart_names = ChartOfAccountsPredefinedNames {
-            ext_dimension_types_owner: "ChartOfCharacteristicTypes.Субконто".to_string(),
+            ext_dimension_types_owner: Some("ChartOfCharacteristicTypes.Субконто".to_string()),
             accounting_flags: Vec::new(),
             ext_dimension_accounting_flags: Vec::new(),
         };
@@ -5646,7 +5646,7 @@ mod chart_of_accounts_predefined_tests {
 
     fn names(declared: &[(&str, &str)]) -> ChartOfAccountsPredefinedNames {
         ChartOfAccountsPredefinedNames {
-            ext_dimension_types_owner: "ChartOfCharacteristicTypes.Субконто".to_string(),
+            ext_dimension_types_owner: Some("ChartOfCharacteristicTypes.Субконто".to_string()),
             accounting_flags: declared
                 .iter()
                 .map(|(uuid, name)| {

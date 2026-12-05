@@ -2391,8 +2391,10 @@ pub fn pack_additional_indexes_blob_from_xml(
     let root = format!("{owner_kind}.{owner_name}");
     let mut records = vec![StyleNode::token(indexes.len().to_string())];
     for index in &indexes {
-        let (table_uuid, section) = if index.table == root {
-            (owner_uuid.to_string(), None)
+        let (table_uuid, section) = if index.table.is_empty() {
+            (None, None)
+        } else if index.table == root {
+            (Some(owner_uuid.to_string()), None)
         } else if let Some(section) = index
             .table
             .strip_prefix(&format!("{root}."))
@@ -2404,7 +2406,7 @@ pub fn pack_additional_indexes_blob_from_xml(
                     index.table
                 )
             })?;
-            (uuid.clone(), Some(section))
+            (Some(uuid.clone()), Some(section))
         } else {
             return Err(anyhow!(
                 "unsupported AdditionalIndexes table {}",
@@ -2453,7 +2455,10 @@ pub fn pack_additional_indexes_blob_from_xml(
                 field_list(&index.indexed_fields)?,
                 field_list(&index.additional_fields)?,
                 StyleNode::token(format_1c_string(&index.name)),
-                StyleNode::List(vec![StyleNode::token("0"), StyleNode::token(table_uuid)]),
+                match table_uuid {
+                    Some(uuid) => StyleNode::List(vec![StyleNode::token("0"), StyleNode::token(uuid)]),
+                    None => StyleNode::List(vec![StyleNode::token("0")]),
+                },
                 StyleNode::token("1"),
                 StyleNode::token("00000000-0000-0000-0000-000000000000"),
             ]),

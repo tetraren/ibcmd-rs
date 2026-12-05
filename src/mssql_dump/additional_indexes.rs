@@ -213,13 +213,25 @@ pub(super) fn parse_additional_indexes(
             .ok_or_else(|| anyhow!("additional-index record carries no name"))?;
         let table_fields = split_1c_braced_fields(body[5].trim(), 0)
             .ok_or_else(|| anyhow!("additional-index record carries no table"))?;
-        let table_uuid = table_fields
-            .get(1)
-            .and_then(|value| parse_uuid_field(value.trim()))
-            .ok_or_else(|| anyhow!("additional-index table holds no uuid"))?;
-        let table = resolve_table(&table_uuid, owner, object_refs)?;
-        let family =
-            AdditionalIndexStandardFieldFamily::for_table(&owner.kind, table_uuid == owner.uuid);
+        let (table, family) = if table_fields.len() == 1 && table_fields[0].trim() == "0" {
+            // An incomplete additional index with no table selected stores `{0}`
+            // instead of `{0,<table uuid>}`.
+            (
+                String::new(),
+                AdditionalIndexStandardFieldFamily::for_table(&owner.kind, true),
+            )
+        } else {
+            let table_uuid = table_fields
+                .get(1)
+                .and_then(|value| parse_uuid_field(value.trim()))
+                .ok_or_else(|| anyhow!("additional-index table holds no uuid"))?;
+            let table = resolve_table(&table_uuid, owner, object_refs)?;
+            let family = AdditionalIndexStandardFieldFamily::for_table(
+                &owner.kind,
+                table_uuid == owner.uuid,
+            );
+            (table, family)
+        };
         indexes.push(AdditionalIndex {
             id,
             name,
@@ -260,10 +272,14 @@ pub(super) fn format_additional_indexes_xml(indexes: &[AdditionalIndex]) -> Stri
             "\t\t<Name>{}</Name>\r\n",
             escape_xml_text(&index.name)
         ));
-        xml.push_str(&format!(
-            "\t\t<Table>{}</Table>\r\n",
-            escape_xml_text(&index.table)
-        ));
+        if index.table.is_empty() {
+            xml.push_str("\t\t<Table/>\r\n");
+        } else {
+            xml.push_str(&format!(
+                "\t\t<Table>{}</Table>\r\n",
+                escape_xml_text(&index.table)
+            ));
+        }
         push_field_list(&mut xml, "IndexedFields", &index.indexed_fields);
         push_field_list(&mut xml, "AdditionalFields", &index.additional_fields);
         xml.push_str("\t</AdditionalIndex>\r\n");
@@ -488,5 +504,40 @@ mod tests {
             error.to_string().contains("field Period is not a field"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn unset_table_additional_index_parses_formats_and_roundtrips() {
+        let body = concat!(
+            "{1,\r\n",
+            "{1,\r\n",
+            "{\"#\",4b3b32e1-14f6-4ce8-b4c4-1bc85a74237e,\r\n",
+            "{1,4032ec22-00f6-02fd-96a1-fd3f3ebd6c1b,\r\n",
+            "{0},\r\n",
+            "{0},\"Индекс1\",\r\n",
+            "{0},1650816800,00000000-0000-0000-0000-000000000000}\r\n",
+            "}\r\n",
+            "}\r\n",
+            "}"
+        );
+        let owner = AdditionalIndexesOwner {
+            uuid: "3bed2bd1-ff33-4d98-8db6-f31afa873bed".to_string(),
+            kind: "Catalog".to_string(),
+            name: "Products".to_string(),
+        };
+        let indexes = parse_additional_indexes(body.as_bytes(), &owner, &BTreeMap::new()).unwrap();
+        assert_eq!(indexes.len(), 1);
+        assert_eq!(indexes[0].name, "Индекс1");
+        assert!(indexes[0].table.is_empty());
+        assert!(indexes[0].indexed_fields.is_empty());
+        assert!(indexes[0].additional_fields.is_empty());
+
+        let xml = format_additional_indexes_xml(&indexes);
+        assert!(xml.contains("\t\t<Table/>\r\n"), "unexpected xml: {xml}");
+
+        let roundtripped = pack_and_read_catalog_indexes(&indexes, false).unwrap();
+        assert_eq!(roundtripped.len(), 1);
+        assert_eq!(roundtripped[0].name, "Индекс1");
+        assert!(roundtripped[0].table.is_empty());
     }
 }

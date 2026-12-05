@@ -843,6 +843,7 @@ pub(in crate::mssql_dump) fn child_order(parent: &str) -> Option<&'static [&'sta
             "DefaultItem",
             "TitleTextColor",
             "TitleBackColor",
+            "TitleFont",
             "TitleLocation",
             "WarningOnEditRepresentation",
             "TitleHeight",

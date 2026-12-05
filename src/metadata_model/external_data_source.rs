@@ -10,7 +10,7 @@ use ibcmd_core::identity::ObjectUuid;
 use ibcmd_schema::external_data_source as schema;
 use ibcmd_xml::{XmlReader, decode_empty_external_data_source, metadata::MetadataEnvelope};
 
-use super::brace::{Brace, parse_row};
+use super::brace::{Brace, NIL_UUID, parse_row};
 use super::common::Header;
 use super::export::values::{
     Owner, attribute_header, attribute_properties, bool_text, code_text, header, header_elements,

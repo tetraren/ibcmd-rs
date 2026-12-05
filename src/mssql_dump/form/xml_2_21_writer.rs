@@ -1740,4 +1740,33 @@ mod tests {
         );
         assert_eq!(written, expected);
     }
+
+    #[test]
+    fn picture_field_with_title_font_places_children_in_2_21_order() {
+        let xml = form(
+            "\t\t<PictureField name=\"Pic\" id=\"10\">\r\n\
+\t\t\t<DataPath>Pic</DataPath>\r\n\
+\t\t\t<TitleFont ref=\"style:NormalTextFont\" kind=\"StyleItem\"/>\r\n\
+\t\t\t<TitleLocation>None</TitleLocation>\r\n\
+\t\t\t<ContextMenu name=\"PicКонтекстноеМеню\" id=\"11\"/>\r\n\
+\t\t</PictureField>\r\n",
+        );
+        let mut editor = XmlEdits::new_lenient(&xml).unwrap();
+        let picture_field = editor
+            .elements
+            .iter()
+            .position(|el| el.tag == "PictureField")
+            .unwrap();
+        editor
+            .insert_child(picture_field, "AutoEditMode", "<AutoEditMode>false</AutoEditMode>\r\n")
+            .unwrap();
+        let written = editor.finish().unwrap();
+        let title_font = written.find("<TitleFont").unwrap();
+        let title_location = written.find("<TitleLocation>").unwrap();
+        let auto_edit = written.find("<AutoEditMode>false</AutoEditMode>").unwrap();
+        let context_menu = written.find("<ContextMenu").unwrap();
+        assert!(title_font < title_location);
+        assert!(title_location < auto_edit);
+        assert!(auto_edit < context_menu);
+    }
 }

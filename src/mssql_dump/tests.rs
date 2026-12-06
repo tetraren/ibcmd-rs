@@ -16252,7 +16252,13 @@ fn table_auto_add_incomplete_uses_validated_fixed_tail_scalar() {
 #[test]
 fn table_auto_add_incomplete_tail_rule_beats_slot_40_end_to_end() {
     // Saved production wrapper-55 layout; cases change only scalar values.
-    const TABLE: &str = include_str!("../../.tmp_zhurnal_spisokdokumentov_table_raw.txt");
+    // Loaded at runtime so CI builds succeed when the gitignored local fixture is absent.
+    let table_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(".tmp_zhurnal_spisokdokumentov_table_raw.txt");
+    let Ok(table_raw) = std::fs::read_to_string(&table_path) else {
+        return;
+    };
+    let table = table_raw.as_str();
     struct Sink;
     impl FormItemTraceSink for Sink {
         fn record(&self, _event: FormItemTraceEvent) {}
@@ -16270,7 +16276,7 @@ fn table_auto_add_incomplete_tail_rule_beats_slot_40_end_to_end() {
     }
 
     // Old slot-40 logic would omit this value; the fixed tail emits false.
-    let mut false_fields = split_1c_braced_fields(TABLE, 0)
+    let mut false_fields = split_1c_braced_fields(table, 0)
         .unwrap()
         .into_iter()
         .map(str::to_string)
@@ -16289,7 +16295,7 @@ fn table_auto_add_incomplete_tail_rule_beats_slot_40_end_to_end() {
     );
 
     // Old slot-40 logic would emit false; the fixed tail emits true instead.
-    let mut true_fields = split_1c_braced_fields(TABLE, 0)
+    let mut true_fields = split_1c_braced_fields(table, 0)
         .unwrap()
         .into_iter()
         .map(str::to_string)
@@ -16309,7 +16315,7 @@ fn table_auto_add_incomplete_tail_rule_beats_slot_40_end_to_end() {
 
     // Old slot-40 logic would emit false; tail code 2 is the platform
     // default and must omit the property altogether.
-    let mut omitted_fields = split_1c_braced_fields(TABLE, 0)
+    let mut omitted_fields = split_1c_braced_fields(table, 0)
         .unwrap()
         .into_iter()
         .map(str::to_string)
@@ -16341,7 +16347,13 @@ fn table_auto_max_width_tail_rule_is_end_to_end_and_traced() {
 
     // A saved real wrapper-55 layout with a nonempty counted property bag.
     // Cases below mutate only the independently validated scalars under test.
-    const TABLE: &str = include_str!("../../.tmp_zhurnal_spisokdokumentov_table_raw.txt");
+    // Loaded at runtime so CI builds succeed when the gitignored local fixture is absent.
+    let table_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(".tmp_zhurnal_spisokdokumentov_table_raw.txt");
+    let Ok(table_raw) = std::fs::read_to_string(&table_path) else {
+        return;
+    };
+    let table = table_raw.as_str();
 
     fn run(table: String) -> (FormChildItem, FormItemSchemaTraceEvent) {
         let layout = format!("{{1,aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa,{table}}}");
@@ -16367,7 +16379,7 @@ fn table_auto_max_width_tail_rule_is_end_to_end_and_traced() {
 
     // Case A: the deprecated (53, 54) discriminator is false, but the fixed
     // reverse-tail slot is 0 and must still emit AutoMaxWidth=false.
-    let mut a = split_1c_braced_fields(TABLE, 0)
+    let mut a = split_1c_braced_fields(table, 0)
         .unwrap()
         .into_iter()
         .map(str::to_string)
@@ -16392,7 +16404,7 @@ fn table_auto_max_width_tail_rule_is_end_to_end_and_traced() {
 
     // Case B has exactly the old false-positive pair (53, 54) = (0, 2),
     // while reverse-15=1 means the XML must omit it.
-    let mut b = split_1c_braced_fields(TABLE, 0)
+    let mut b = split_1c_braced_fields(table, 0)
         .unwrap()
         .into_iter()
         .map(str::to_string)

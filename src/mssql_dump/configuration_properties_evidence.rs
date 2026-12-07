@@ -42,6 +42,10 @@ static EVIDENCED_DEFAULT_REFERENCE_TEXT: LazyLock<String> = LazyLock::new(|| {
 
 /// The tuple field of `<DefaultStyle>` (a style reference or the nil uuid).
 const CONFIGURATION_DEFAULT_STYLE_TUPLE_FIELD: usize = 9;
+/// The tuple field of `<ObjectAutonumerationMode>` (`0` = `AutoFree`, `1` = `NotAutoFree`).
+const CONFIGURATION_OBJECT_AUTONUMERATION_MODE_TUPLE_FIELD: usize = 19;
+/// The tuple field of `<DefaultRunMode>` (`0` = `OrdinaryApplication`, `1` = `ManagedApplication`).
+const CONFIGURATION_DEFAULT_RUN_MODE_TUPLE_FIELD: usize = 21;
 
 /// The reference's own Configuration `<Properties>` tuple, split into its
 /// declared fields the same way every probe's is.
@@ -64,6 +68,7 @@ pub(super) fn evidenced_default_reference_fields_from(from: usize) -> &'static [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ConfigurationPropertiesEvidencedFields {
     pub(crate) include_help_in_contents_xml: &'static str,
+    pub(crate) object_autonumeration_mode_xml: &'static str,
     pub(crate) use_managed_form_in_ordinary_application_xml: &'static str,
     pub(crate) use_ordinary_form_in_managed_application_xml: &'static str,
     pub(crate) modality_use_mode_xml: &'static str,
@@ -185,6 +190,29 @@ pub(crate) fn parse_configuration_properties_evidenced_default_block_on(
         "IncludeHelpInContents",
         |digit| policy.include_help_in_contents_xml(digit),
     )?;
+    let object_autonumeration_mode_xml = typed_field(
+        fields,
+        CONFIGURATION_OBJECT_AUTONUMERATION_MODE_TUPLE_FIELD,
+        "ObjectAutonumerationMode",
+        |digit| match digit {
+            b'0' => Some("AutoFree"),
+            b'1' => Some("NotAutoFree"),
+            _ => None,
+        },
+    )?;
+    // Field 21 is `<DefaultRunMode>`, decoded by `parse_configuration_properties_from_text`;
+    // validate its two known stored codes here so an `OrdinaryApplication` (`0`)
+    // configuration does not fail closed in the unproven-field sweep below.
+    let _ = typed_field(
+        fields,
+        CONFIGURATION_DEFAULT_RUN_MODE_TUPLE_FIELD,
+        "DefaultRunMode",
+        |digit| match digit {
+            b'0' => Some("OrdinaryApplication"),
+            b'1' => Some("ManagedApplication"),
+            _ => None,
+        },
+    )?;
     let use_managed_form_in_ordinary_application_xml = typed_field(
         fields,
         policy.use_managed_form_in_ordinary_application_tuple_field(),
@@ -229,7 +257,14 @@ pub(crate) fn parse_configuration_properties_evidenced_default_block_on(
         // configuration (compatibility 8.3.9) stores its style `Основной`
         // there and the platform prints `<DefaultStyle>Style.Основной`,
         // nothing else differing with it.
-        if index == CONFIGURATION_DEFAULT_STYLE_TUPLE_FIELD {
+        // Fields 19 (`ObjectAutonumerationMode`) and 21 (`DefaultRunMode`) are
+        // decoded and fail-closed validated above.
+        if matches!(
+            index,
+            CONFIGURATION_DEFAULT_STYLE_TUPLE_FIELD
+                | CONFIGURATION_OBJECT_AUTONUMERATION_MODE_TUPLE_FIELD
+                | CONFIGURATION_DEFAULT_RUN_MODE_TUPLE_FIELD
+        ) {
             continue;
         }
         let (Some(ours), Some(theirs)) = (fields.get(index), reference.get(index)) else {
@@ -251,6 +286,7 @@ pub(crate) fn parse_configuration_properties_evidenced_default_block_on(
 
     Ok(ConfigurationPropertiesEvidencedFields {
         include_help_in_contents_xml,
+        object_autonumeration_mode_xml,
         use_managed_form_in_ordinary_application_xml,
         use_ordinary_form_in_managed_application_xml,
         modality_use_mode_xml,
@@ -595,6 +631,48 @@ mod tests {
         assert_eq!(
             parse_configuration_properties_evidenced_default_block(&fields),
             Err(ConfigurationPropertiesEvidenceError::UnexpectedTupleArity { found: 60 })
+        );
+    }
+
+    #[test]
+    fn object_autonumeration_mode_and_default_run_mode_decode_both_values_and_fail_closed() {
+        let text = load(T1_BASE_B64);
+        let base = fields_of(&text);
+        assert_eq!(
+            parse_configuration_properties_evidenced_default_block(&base)
+                .unwrap()
+                .object_autonumeration_mode_xml,
+            "NotAutoFree"
+        );
+
+        let mut auto_free = base.clone();
+        auto_free[19] = "0";
+        auto_free[21] = "0";
+        assert_eq!(
+            parse_configuration_properties_evidenced_default_block(&auto_free)
+                .unwrap()
+                .object_autonumeration_mode_xml,
+            "AutoFree"
+        );
+
+        let mut bad_autonum = base.clone();
+        bad_autonum[19] = "2";
+        assert_eq!(
+            parse_configuration_properties_evidenced_default_block(&bad_autonum),
+            Err(ConfigurationPropertiesEvidenceError::UnrecognizedDigit {
+                field: "ObjectAutonumerationMode",
+                byte: b'2',
+            })
+        );
+
+        let mut bad_run_mode = base;
+        bad_run_mode[21] = "2";
+        assert_eq!(
+            parse_configuration_properties_evidenced_default_block(&bad_run_mode),
+            Err(ConfigurationPropertiesEvidenceError::UnrecognizedDigit {
+                field: "DefaultRunMode",
+                byte: b'2',
+            })
         );
     }
 }

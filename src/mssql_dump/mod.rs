@@ -3771,14 +3771,14 @@ fn dump_table_rows_with_options_mode(
     }
     respell_any_ib_ref_by_compatibility(&mut metadata_type_indexes, metadata_texts, source_version);
     let MetadataTypeIndexes {
-        references: type_index,
+        references: mut type_index,
         reference_collisions: type_index_collisions,
-        dcs: dcs_type_index,
+        dcs: mut dcs_type_index,
     } = metadata_type_indexes;
-    let moxel_generated_types =
+    let mut moxel_generated_types =
         build_moxel_generated_type_index(&type_index, &type_index_collisions);
     let MetadataObjectReferenceIndexes {
-        references: object_refs,
+        references: mut object_refs,
         resolutions: object_ref_resolutions,
     } = if extract_metadata_xml || needs_source_layout_refs {
         let mut indexes = build_metadata_object_reference_indexes_from_texts(&metadata_texts);
@@ -4085,7 +4085,6 @@ fn dump_table_rows_with_options_mode(
         &type_index,
         &object_refs,
     ));
-    let form_object_ref_index = FormObjectRefIndex::new(&form_object_refs);
     let mut metadata_object_refs = object_refs.clone();
     extend_metadata_owner_value_references(&mut metadata_object_refs, &predefined_item_refs)?;
     extend_metadata_owner_value_references(
@@ -4166,6 +4165,22 @@ fn dump_table_rows_with_options_mode(
     } else {
         None
     };
+    if let Some(model) = model.as_ref() {
+        let added_types = backfill_legacy_indexes_from_model(
+            model.names(),
+            &mut object_refs,
+            &mut metadata_object_refs,
+            &mut form_object_refs,
+            &mut type_index,
+            &type_index_collisions,
+            &mut dcs_type_index,
+        );
+        if added_types {
+            moxel_generated_types =
+                build_moxel_generated_type_index(&type_index, &type_index_collisions);
+        }
+    }
+    let form_object_ref_index = FormObjectRefIndex::new(&form_object_refs);
 
     // A row's own write error stays that row's: this path can go on past a
     // failed row, so its files are written on the row's thread unless a streaming sink is active.
@@ -5039,11 +5054,11 @@ fn dump_table_rows_streamed(
         source_version,
     );
     let MetadataTypeIndexes {
-        references: type_index,
+        references: mut type_index,
         reference_collisions: type_index_collisions,
-        dcs: dcs_type_index,
+        dcs: mut dcs_type_index,
     } = metadata_type_indexes;
-    let moxel_generated_types =
+    let mut moxel_generated_types =
         build_moxel_generated_type_index(&type_index, &type_index_collisions);
     timings.prepare_type_index_ms += elapsed_ms(index_part_started);
     cpu_add(&mut timings, "prepare.type_index", index_part_cpu);
@@ -5114,7 +5129,7 @@ fn dump_table_rows_streamed(
         || child_references.get_or_init(|| child_references_by_row(&index_metadata_texts));
     let detail_started = PartClock::start();
     let MetadataObjectReferenceIndexes {
-        references: object_refs,
+        references: mut object_refs,
         resolutions: object_ref_resolutions,
     } = if (extract_metadata_xml || needs_source_layout_refs)
         && (source_reference_needs.object_refs || build_selected_local_refs)
@@ -5565,7 +5580,6 @@ fn dump_table_rows_streamed(
         &type_index,
         &object_refs,
     ));
-    let form_object_ref_index = FormObjectRefIndex::new(&form_object_refs);
     let mut metadata_object_refs = object_refs.clone();
     extend_metadata_owner_value_references(&mut metadata_object_refs, &predefined_item_refs)?;
     extend_metadata_owner_value_references(
@@ -5648,6 +5662,22 @@ fn dump_table_rows_streamed(
     } else {
         None
     };
+    if let Some(model) = model.as_ref() {
+        let added_types = backfill_legacy_indexes_from_model(
+            model.names(),
+            &mut object_refs,
+            &mut metadata_object_refs,
+            &mut form_object_refs,
+            &mut type_index,
+            &type_index_collisions,
+            &mut dcs_type_index,
+        );
+        if added_types {
+            moxel_generated_types =
+                build_moxel_generated_type_index(&type_index, &type_index_collisions);
+        }
+    }
+    let form_object_ref_index = FormObjectRefIndex::new(&form_object_refs);
     timings.prepare_indexes_ms = elapsed_ms(prepare_started);
     cpu_add(&mut timings, "prepare", prepare_cpu);
     if profile_indexes_only() {
@@ -11515,6 +11545,8 @@ struct ConfigurationProperties {
     default_report_settings_form: Option<ConfigurationRootReference>,
     /// `<DefaultSearchForm>`, decoded from tuple field 37 on the same terms.
     default_search_form: Option<ConfigurationRootReference>,
+    /// `<DefaultConstantsForm>`, decoded from the directory section's second uuid.
+    default_constants_form: Option<String>,
     used_mobile_application_functionalities: Vec<ConfigurationMobileApplicationFunctionality>,
     used_mobile_application_permission_messages:
         Vec<ConfigurationMobileApplicationPermissionMessage>,
@@ -11893,6 +11925,69 @@ fn build_moxel_generated_type_index(
 
 fn build_metadata_type_index_from_texts(rows: &[MetadataTextRow]) -> BTreeMap<String, String> {
     build_metadata_type_indexes_from_texts(rows).references
+}
+
+/// Fills missing entries in the legacy object-reference and generated-type
+/// indexes from the version-independent `metadata_model::export::NameIndex`.
+///
+/// Older 8.3 configurations store metadata owners under earlier `object_code`
+/// revisions (e.g. `Task` 31, `InformationRegister` 29, `AccumulationRegister`
+/// 26, `ChartOfAccounts` 30, `ChartOfCalculationTypes` 33, `DataProcessor` 16)
+/// and earlier child wrappers that `RAW_GENERATED_TYPE_SCHEMAS` and the legacy
+/// offset heuristics may miss, while `metadata_model::export::object_names`
+/// already resolves them by layout slot and collection UUID. Only absent keys
+/// are inserted, so modern configurations keep their exact existing indexes.
+fn backfill_legacy_indexes_from_model(
+    names: &crate::metadata_model::export::NameIndex,
+    object_refs: &mut BTreeMap<String, String>,
+    metadata_object_refs: &mut BTreeMap<String, String>,
+    form_object_refs: &mut BTreeMap<String, String>,
+    type_index: &mut BTreeMap<String, String>,
+    type_index_collisions: &BTreeSet<String>,
+    dcs_type_index: &mut DcsTypeIndex,
+) -> bool {
+    let mut added_types = false;
+    for (uuid, full_name) in names.name_entries() {
+        if full_name == "Configuration" {
+            continue;
+        }
+        let key = uuid.to_ascii_lowercase();
+        object_refs
+            .entry(key.clone())
+            .or_insert_with(|| full_name.to_owned());
+        metadata_object_refs
+            .entry(key.clone())
+            .or_insert_with(|| full_name.to_owned());
+        form_object_refs
+            .entry(key)
+            .or_insert_with(|| full_name.to_owned());
+    }
+    for (type_id, name) in names.type_entries() {
+        let key = type_id.to_ascii_lowercase();
+        let qname = format!("cfg:{name}");
+        if !type_index_collisions.contains(&key) && !type_index.contains_key(&key) {
+            type_index.insert(key.clone(), qname.clone());
+            added_types = true;
+        }
+        dcs_type_index
+            .entry(key)
+            .or_insert_with(|| model_generated_type_dcs_resolution(name, qname));
+    }
+    added_types
+}
+
+fn model_generated_type_dcs_resolution(name: &str, qname: String) -> DcsTypeResolution {
+    let prefix = name.split('.').next().unwrap_or_default();
+    if prefix == "DefinedType"
+        || prefix.ends_with("TabularSection")
+        || prefix.ends_with("TabularSectionRow")
+    {
+        DcsTypeResolution::KeepId
+    } else if prefix == "Characteristic" {
+        DcsTypeResolution::TypeSet { qname }
+    } else {
+        DcsTypeResolution::Type { qname }
+    }
 }
 
 fn build_metadata_type_indexes_from_texts(rows: &[MetadataTextRow]) -> MetadataTypeIndexes {
@@ -12498,7 +12593,7 @@ const RAW_GENERATED_TYPE_SCHEMAS: &[RawGeneratedTypeSchema] = &[
         ],
     },
     RawGeneratedTypeSchema {
-        object_codes: &[32, 33],
+        object_codes: &[31, 32, 33],
         conditions: &[RawGeneratedTypeCondition::HeaderIndex(1)],
         slots: &[
             RawGeneratedTypeSlot {
@@ -38818,7 +38913,19 @@ fn format_configuration_source_xml(
     }
     if let Some(evidenced) = evidenced {
         let policy = ibcmd_schema::configuration_properties_evidenced_default_block_policy();
-        insert.push_str(policy.data_lock_and_object_autonumeration_segment());
+        let data_lock_segment = policy.data_lock_and_object_autonumeration_segment();
+        if evidenced.object_autonumeration_mode_xml == "NotAutoFree" {
+            insert.push_str(data_lock_segment);
+        } else {
+            insert.push_str(&data_lock_segment.replacen(
+                "<ObjectAutonumerationMode>NotAutoFree</ObjectAutonumerationMode>",
+                &format!(
+                    "<ObjectAutonumerationMode>{}</ObjectAutonumerationMode>",
+                    evidenced.object_autonumeration_mode_xml
+                ),
+                1,
+            ));
+        }
         insert.push_str(&format!(
             "\t\t\t<ModalityUseMode>{}</ModalityUseMode>\r\n\
 \t\t\t<SynchronousPlatformExtensionAndAddInCallUseMode>{}</SynchronousPlatformExtensionAndAddInCallUseMode>\r\n\
@@ -38835,10 +38942,18 @@ fn format_configuration_source_xml(
         properties.compatibility_mode.as_deref(),
     );
     if evidenced.is_some() {
-        insert.push_str(
-            ibcmd_schema::configuration_properties_evidenced_default_block_policy()
-                .default_constants_form_segment(),
-        );
+        if let Some(default_constants_form) = properties.default_constants_form.as_deref() {
+            push_optional_simple_property_xml(
+                &mut insert,
+                "DefaultConstantsForm",
+                Some(default_constants_form),
+            );
+        } else {
+            insert.push_str(
+                ibcmd_schema::configuration_properties_evidenced_default_block_policy()
+                    .default_constants_form_segment(),
+            );
+        }
     }
     insert_metadata_properties_xml(&mut xml, &insert);
     xml

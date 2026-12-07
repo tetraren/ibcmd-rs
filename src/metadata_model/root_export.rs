@@ -31,6 +31,8 @@ struct RootRow<'a> {
     uuid: String,
     /// (section class id, contained object id), in stored order.
     contained: Vec<(&'static str, String)>,
+    /// `<DefaultConstantsForm>` uuid stored beside the directory section's identity.
+    default_constants_form: String,
     /// (kind, uuids) of every non-empty slot, in stored order.
     objects: Vec<(&'static str, Vec<String>)>,
     tuple: &'a [Brace],
@@ -75,6 +77,7 @@ fn read_row(row: &Brace) -> Result<RootRow<'_>> {
         );
     }
     let mut contained = Vec::with_capacity(SECTIONS.len());
+    let mut default_constants_form = NIL_UUID.to_string();
     let mut objects = Vec::new();
     let mut tuple = None;
     for (index, section) in SECTIONS.iter().enumerate() {
@@ -109,7 +112,7 @@ fn read_row(row: &Brace) -> Result<RootRow<'_>> {
                     bail!("the directory section body does not open with 1");
                 }
                 let identity = list(item(inner, 1)?)?;
-                let _ = atom(item(identity, 1)?)?;
+                default_constants_form = atom(item(identity, 1)?)?.to_ascii_lowercase();
                 (identity_of(item(identity, 0)?)?, &inner[2..])
             }
             Wrapper::Zero => {
@@ -179,6 +182,7 @@ fn read_row(row: &Brace) -> Result<RootRow<'_>> {
     Ok(RootRow {
         uuid,
         contained,
+        default_constants_form,
         objects,
         tuple,
         shape,
@@ -417,12 +421,6 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
         (58, "1"),
     ] {
         expect(t, index, expected)?;
-    }
-    if !matches!(atom(item(t, 19)?)?, "0" | "1") {
-        bail!(
-            "Configuration field 19 holds {}; expected 0 or 1",
-            atom(item(t, 19)?)?
-        );
     }
     match shape {
         ConfigurationShape::V67 => {}
@@ -851,7 +849,10 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
         item(t, 8)?,
     )?);
     push(leaf("DataLockControlMode", "Managed"));
-    push(leaf("ObjectAutonumerationMode", "NotAutoFree"));
+    push(leaf(
+        "ObjectAutonumerationMode",
+        code(t, 19, &[("AutoFree", "0"), ("NotAutoFree", "1")])?,
+    ));
     push(leaf("ModalityUseMode", code(t, 36, &modes)?));
     push(leaf(
         "SynchronousPlatformExtensionAndAddInCallUseMode",
@@ -866,7 +867,13 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     }
     push(leaf("DatabaseTablespacesUseMode", "DontUse"));
     push(leaf("CompatibilityMode", compatibility));
-    push(el("DefaultConstantsForm"));
+    let default_constants_form = reference_name(&parsed.default_constants_form, &context.names)?;
+    if !default_constants_form.is_empty() && !default_constants_form.starts_with("CommonForm.") {
+        bail!(
+            "Configuration <DefaultConstantsForm> names {default_constants_form}, not a CommonForm"
+        );
+    }
+    push(leaf("DefaultConstantsForm", default_constants_form));
 
     let mut internal = el("InternalInfo");
     for (class_id, object_id) in &parsed.contained {
@@ -1087,6 +1094,66 @@ mod tests {
         let names = object_names("Configuration", &tree).unwrap();
         assert_eq!(names.uuid, "11111111-1111-1111-1111-111111111111");
         assert_eq!(names.full_name, "Configuration");
+
+        // AutoFree (`0` in field 19) and non-empty DefaultConstantsForm
+        // (stored beside the directory section's identity) round-trip too.
+        fs::create_dir_all(root.join("CommonForms")).unwrap();
+        let constants_form_uuid = "33333333-3333-3333-3333-333333333333";
+        fs::write(
+            root.join("CommonForms").join("ФормаКонстант.xml"),
+            file(&[
+                format!("\t<CommonForm uuid=\"{constants_form_uuid}\">"),
+                "\t\t<Properties>".into(),
+                "\t\t\t<Name>ФормаКонстант</Name>".into(),
+                "\t\t\t<Synonym/>".into(),
+                "\t\t\t<Comment/>".into(),
+                "\t\t\t<FormType>Managed</FormType>".into(),
+                "\t\t\t<IncludeHelpInContents>false</IncludeHelpInContents>".into(),
+                "\t\t\t<UsePurposes>".into(),
+                "\t\t\t\t<v8:Value xsi:type=\"app:ApplicationUsePurpose\">PlatformApplication</v8:Value>".into(),
+                "\t\t\t</UsePurposes>".into(),
+                "\t\t\t<UseStandardCommands>true</UseStandardCommands>".into(),
+                "\t\t\t<ExtendedPresentation/>".into(),
+                "\t\t\t<Explanation/>".into(),
+                "\t\t</Properties>".into(),
+                "\t</CommonForm>".into(),
+            ]),
+        )
+        .unwrap();
+        let xml_autofree = xml
+            .replacen(
+                "<ObjectAutonumerationMode>NotAutoFree</ObjectAutonumerationMode>",
+                "<ObjectAutonumerationMode>AutoFree</ObjectAutonumerationMode>",
+                1,
+            )
+            .replacen(
+                "<DefaultConstantsForm/>",
+                "<DefaultConstantsForm>CommonForm.ФормаКонстант</DefaultConstantsForm>",
+                1,
+            )
+            .replacen(
+                "\t\t\t<Language>Русский</Language>\r\n",
+                "\t\t\t<Language>Русский</Language>\r\n\t\t\t<CommonForm>ФормаКонстант</CommonForm>\r\n",
+                1,
+            );
+        fs::write(&path, &xml_autofree).unwrap();
+        let descriptor_context_af = DescriptorContext::new(&root, "2.20").unwrap();
+        let row_af = compile_descriptor(
+            "Configuration",
+            &path,
+            xml_autofree.as_bytes(),
+            &descriptor_context_af,
+        )
+        .unwrap();
+        let context_af = ExportContext {
+            names: NameIndex::from_config_index(&descriptor_context_af.index),
+            version: "2.20".to_string(),
+            compat: compatibility(&descriptor_context_af),
+        };
+        assert_eq!(
+            export_descriptor("Configuration", &row_af, &context_af).unwrap(),
+            xml_autofree
+        );
         assert_eq!(
             top_level_objects(&tree).unwrap(),
             vec![("Language".to_string(), language_uuid.to_string())]

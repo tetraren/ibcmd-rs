@@ -2022,8 +2022,9 @@ pub(super) fn standalone_child_reference(
         ));
     }
     if owner_kind == "Task"
-        && is_offset_inside_metadata_object_code(text, marker_start, 4)
         && is_offset_inside_metadata_object_code(text, marker_start, 27)
+        && (is_offset_inside_task_addressing_attribute_list(text, marker_start)
+            || is_offset_inside_metadata_object_code(text, marker_start, 4))
     {
         return Some(format!(
             "Task.{owner_name}.AddressingAttribute.{}",
@@ -2199,6 +2200,13 @@ pub(super) fn is_offset_inside_accounting_register_attribute_list(
     offset: usize,
 ) -> bool {
     is_offset_inside_any_list_marker(text, offset, &["{9d28ee33-9c7e-4a1b-8f13-50aa9b36607b,"])
+}
+
+/// True inside a task's addressing-attribute collection (`e97c0570-…`),
+/// regardless of the per-item wrapper version (`{3,{27,…}}` in older 8.3
+/// exports vs `{4,{27,…}}` in 8.3.27).
+pub(super) fn is_offset_inside_task_addressing_attribute_list(text: &str, offset: usize) -> bool {
+    is_offset_inside_any_list_marker(text, offset, &["{e97c0570-251c-4566-b0f1-10686820f143,"])
 }
 
 /// True inside an accumulation register's attribute list.
@@ -4022,6 +4030,8 @@ pub(super) fn extract_configuration_source_xml(
                 return None;
             }
         }
+        properties.default_constants_form =
+            parse_configuration_default_constants_form(text, uuid, object_refs).ok()?;
     }
     let root_layout = parse_configuration_root_layout(text, uuid);
     let child_objects = root_layout
@@ -4233,6 +4243,7 @@ pub(super) fn parse_configuration_properties_from_text(
         default_report_variant_form: None,
         default_report_settings_form: None,
         default_search_form: None,
+        default_constants_form: None,
         used_mobile_application_functionalities: Vec::new(),
         used_mobile_application_permission_messages: Vec::new(),
         allowed_incoming_share_request_types: Vec::new(),
@@ -5065,6 +5076,75 @@ fn parse_configuration_root_envelope(text: &str) -> Option<ConfigurationRootEnve
 /// The configuration root record `uuid` (its layout reads).
 pub(super) fn is_configuration_root_row(text: &str, uuid: &str) -> bool {
     parse_configuration_root_layout(text, uuid).is_some()
+}
+
+/// Reads `<DefaultConstantsForm>` from the directory section
+/// (`9fcd25a0-4822-11d4-9414-008048da11f9`, `{6,{1,{{1,0,<id>},<form_uuid>},…}}`).
+/// Returns `Ok(None)` when the section is absent or holds the nil uuid,
+/// `Ok(Some("CommonForm.<Name>"))` when resolved, and `Err(())` (fail closed)
+/// when a non-zero uuid cannot be resolved to a `CommonForm`.
+fn parse_configuration_default_constants_form(
+    text: &str,
+    uuid: &str,
+    object_refs: &BTreeMap<String, String>,
+) -> Result<Option<String>, ()> {
+    const DIRECTORY_SECTION_CLASS_ID: &str = "9fcd25a0-4822-11d4-9414-008048da11f9";
+    let Some(envelope) = parse_configuration_root_envelope(text) else {
+        return Ok(None);
+    };
+    if !envelope.identity.eq_ignore_ascii_case(uuid) {
+        return Ok(None);
+    }
+    for section in &envelope.sections {
+        let Some(contained_fields) = split_1c_braced_fields(section.trim(), 0) else {
+            continue;
+        };
+        if contained_fields.len() != 2
+            || !contained_fields[0]
+                .trim()
+                .eq_ignore_ascii_case(DIRECTORY_SECTION_CLASS_ID)
+        {
+            continue;
+        }
+        let Some(body) = split_1c_braced_fields(contained_fields[1].trim(), 0) else {
+            return Ok(None);
+        };
+        if body.first().map(|field| field.trim()) != Some("6") {
+            return Ok(None);
+        }
+        let Some(inner) = body
+            .get(1)
+            .and_then(|field| split_1c_braced_fields(field.trim(), 0))
+        else {
+            return Ok(None);
+        };
+        if inner.first().map(|field| field.trim()) != Some("1") {
+            return Ok(None);
+        }
+        let Some(identity_pair) = inner
+            .get(1)
+            .and_then(|field| split_1c_braced_fields(field.trim(), 0))
+        else {
+            return Ok(None);
+        };
+        if identity_pair.len() != 2 {
+            return Ok(None);
+        }
+        let Some(form_uuid) = parse_uuid_field(identity_pair[1].trim()) else {
+            return Err(());
+        };
+        if information_register_uuid_is_zero(&form_uuid) {
+            return Ok(None);
+        }
+        let Some(reference) = object_refs.get(&form_uuid) else {
+            return Err(());
+        };
+        if !reference.starts_with("CommonForm.") {
+            return Err(());
+        }
+        return Ok(Some(reference.clone()));
+    }
+    Ok(None)
 }
 
 fn parse_configuration_root_layout(text: &str, uuid: &str) -> Option<ConfigurationRootLayout> {

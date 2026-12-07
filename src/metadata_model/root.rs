@@ -469,9 +469,11 @@ fn configuration(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<
                 Brace::List(items)
             }
             Wrapper::Directory => {
+                let default_constants_form =
+                    reference(properties, "DefaultConstantsForm", "CommonForm", context)?;
                 let mut items = vec![
                     Brace::num(1),
-                    brace_list![identity, Brace::nil_uuid()],
+                    brace_list![identity, default_constants_form],
                     count,
                 ];
                 items.extend(slots);
@@ -699,9 +701,7 @@ fn properties_tuple(
         ("MainClientApplicationWindowMode", &["Normal"][..]),
         ("DefaultInterface", &[][..]),
         ("DataLockControlMode", &["Managed"][..]),
-        ("ObjectAutonumerationMode", &["NotAutoFree"][..]),
         ("DatabaseTablespacesUseMode", &["DontUse"][..]),
-        ("DefaultConstantsForm", &[][..]),
     ] {
         require_default(p, name, expected)?;
     }
@@ -811,7 +811,12 @@ fn properties_tuple(
         // 17 .. 21
         Brace::num(1),
         pair(),
-        Brace::num(1),
+        enum_of(
+            p,
+            "ObjectAutonumerationMode",
+            &[("AutoFree", 0), ("NotAutoFree", 1)],
+            "NotAutoFree",
+        )?,
         pair(),
         // 21: `DefaultRunMode` (`0` on acc, the one `OrdinaryApplication`
         // corpus, `1` on the other 20).

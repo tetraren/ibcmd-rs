@@ -45,6 +45,7 @@ use crate::cli::InfobaseConfigSourceVersion;
 use crate::sql::SqlExec;
 
 mod form;
+mod metamodel_properties;
 mod project;
 pub(crate) mod properties;
 pub(super) mod root;

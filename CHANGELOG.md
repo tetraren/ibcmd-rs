@@ -2,6 +2,10 @@
 
 Изменения форка относительно базового `Untru/ibcmd-rs` (`v0.4.1`).
 
+## [0.4.6] - 2026-12-07
+- Расширена поддержка заимствованных объектов в расширениях `.cfe`: все универсальные блоки (`ManagerModule`, `ObjectModule`, `RecordSetModule`, `ValueManagerModule`, `CommandModule`, `Module`, `Predefined`, `Flowchart`, `Template`, `Help`, `Style`, `WsDefinitions`, `Package`, `Schedule`, `SettingsStorage.ManagerModule`) сопоставлены с полным перечнем видов метаданных 1С (`properties.rs`, `BLOCK_STATE_ORDER` в `project.rs`).
+- Добавлен обобщённый каталог из 289 свойств метамодели 1С (`metamodel_properties.rs`, извлечён из EDT-метамодели `metamodel.jsonl`) как двусторонний fallback в `meaning` и `guid_for` для всех видов кроме `Configuration` (включая `Catalog.DefaultObjectForm`, `InformationRegister.DefaultRecordForm`, `CommandGroup.Category` и все остальные контролируемые свойства).
+
 ## [0.4.5] - 2026-12-07
 - Добавлено общее аддитивное дозаполнение legacy-индексов (`object_refs`, `metadata_object_refs`, `form_object_refs`, `type_index`, `dcs_type_index`, пересборка `moxel_generated_types`/`form_object_ref_index`) из версионно-независимого `ModelExport::names()` (`backfill_legacy_indexes_from_model`), закрывающее все старые `object_code` и обёртки дочерних элементов для СКД, схем бизнес-процессов (`Flowchart.xml`), форм и макетов без влияния на новые форматы.
 - Определение `Task.*.AddressingAttribute.*` в `standalone_child_reference` переведено на UUID коллекции `e97c0570-251c-4566-b0f1-10686820f143` (независимо от версии обёртки `{3,{27,…}}` vs `{4,{27,…}}`), а в `RAW_GENERATED_TYPE_SCHEMAS` добавлен `Task` `object_code = 31` для `--legacy-export` и `.cfe`.

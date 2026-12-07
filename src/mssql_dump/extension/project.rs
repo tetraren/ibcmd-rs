@@ -513,11 +513,12 @@ fn always_printed(element: &str) -> &'static [&'static str] {
 /// and forms in, whatever the order of the header list (upstream PR 387,
 /// `src/extension/adopted.rs`; `RecordSetModule` sits before the manager module
 /// as it does in the two registers of the БСП 8.3.27 extension).
-const BLOCK_STATE_ORDER: [&str; 11] = [
+const BLOCK_STATE_ORDER: [&str; 19] = [
     "Predefined",
     "Module",
     "ObjectModule",
     "RecordSetModule",
+    "ValueManagerModule",
     "ManagerModule",
     "Form",
     "CommandInterface",
@@ -525,6 +526,13 @@ const BLOCK_STATE_ORDER: [&str; 11] = [
     "Content",
     "Rights",
     "MainSectionCommandInterface",
+    "Flowchart",
+    "Template",
+    "Help",
+    "Style",
+    "WsDefinitions",
+    "Package",
+    "Schedule",
 ];
 
 /// Whether an adopted object of this kind prints `<ChildObjects/>` when it
